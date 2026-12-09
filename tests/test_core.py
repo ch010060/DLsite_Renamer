@@ -424,10 +424,12 @@ class ProcessTest(unittest.TestCase):
         starts = [e for e in events if e[0] == 'start']
         self.assertEqual([e[4] for e in starts], ['RJ123456', 'VJ111111', '', ''])
         results = {os.path.basename(e[3]): e[4] for e in events if e[0] == 'result'}
-        self.assertEqual(results['RJ123456.zip'], ('renamed', 'RJ123456 W (CV. 三橋渡,他).zip'))
-        self.assertEqual(results['VJ111111.zip'], ('problem', 'missing fields: circle'))
-        self.assertEqual(results['ｶﾞｲﾄﾞ.txt'], ('repaired', 'ガイド.txt'))
-        self.assertEqual(results['plain.txt'], ('unchanged', 'plain.txt'))
+        self.assertEqual(results['RJ123456.zip'], core.ItemResult('renamed', 'RJ123456 W (CV. 三橋渡,他).zip'))
+        skipped = results['VJ111111.zip']
+        self.assertEqual((skipped.status, skipped.problem.category, skipped.problem.detail),
+                         ('unchanged', 'missing fields', 'circle'))
+        self.assertEqual(results['ｶﾞｲﾄﾞ.txt'], core.ItemResult('repaired', 'ガイド.txt'))
+        self.assertEqual(results['plain.txt'], core.ItemResult('unchanged', 'plain.txt'))
 
     def test_stop_after_current_item(self):
         import threading

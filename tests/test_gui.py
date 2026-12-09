@@ -100,3 +100,44 @@ class GuiTest(unittest.TestCase):
                     return
                 time.sleep(0.01)
             self.fail('The close request did not destroy the window after the worker finished')
+
+    def test_metadata_problem_still_displays_successful_filename_repair(self):
+        gui = self.load_gui()
+        library = self.directory / 'library'
+        library.mkdir()
+        original = library / 'RJ111111 “old”.zip'
+        original.write_bytes(b'fixture')
+
+        class Missing:
+            def fetch(self, _code):
+                return core.WorkInfo(404, '')
+
+        report = core.process(str(library), core.Options(), core.Config(), lambda _msg: None,
+                              fetcher=Missing(), delay=0, progress=gui['on_progress'])
+        self.assertEqual((report.repaired, len(report.problems)), (1, 1))
+        row = gui['tree'].item(gui['rows'][str(original)], 'values')
+        self.assertEqual(row[3], "RJ111111 'old'.zip")
+        self.assertIn('not found', row[4])
+        self.assertIn('已修復 1', gui['summary'].get())
+        gui['only_problems'].set(1)
+        gui['apply_filter']()
+        self.assertEqual(gui['tree'].get_children(), (gui['rows'][str(original)],))
+
+    def test_relative_paths_distinguish_duplicate_names(self):
+        gui = self.load_gui()
+        left = self.directory / 'a' / 'same.zip'
+        right = self.directory / 'b' / 'same.zip'
+        gui['on_progress']('begin', 0, 2, str(self.directory), [str(left), str(right)])
+        tree = gui['tree']
+        self.assertEqual([tree.item(i, 'values')[2] for i in tree.get_children()], ['a/same.zip', 'b/same.zip'])
+
+    def test_completion_reports_cover_warning_alongside_rename_problem(self):
+        gui = self.load_gui()
+        report = core.Report()
+        report.add('RJ111111', 'not found', 'fixture', 'first')
+        report.warnings.append(core.Problem('RJ222222', 'cover download failed', 'fixture', 'second'))
+        with patch.object(core, 'process', return_value=report), patch.dict(gui, {'call_in_ui': unittest.mock.Mock()}):
+            gui['work'](str(self.directory), core.Options())
+            message = gui['call_in_ui'].call_args.args[3]
+        self.assertIn('1 個項目未重命名', message)
+        self.assertIn('1 個封面下載失敗', message)

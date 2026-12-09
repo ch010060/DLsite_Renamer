@@ -47,6 +47,8 @@ rows = {}         # path -> tree item id
 order = []        # tree item ids in processing order
 status_of = {}    # tree item id -> status
 shown = set()     # tree item ids currently attached (visible) in the list
+problem_rows = set()
+warning_rows = set()
 stripe_of = {}    # tree item id -> row stripe tag ('' or 'stripe')
 counts = {s: 0 for s in STATUS}  # rows per status, kept up to date by set_status (no rescans)
 PUMP_BATCH = 300  # queued messages handled per pump, so a burst of events cannot freeze the window
@@ -119,13 +121,16 @@ def on_progress(event, index, total, path, detail):
     if event == 'begin':
         tree.delete(*tree.get_children())
         rows.clear(), order.clear(), status_of.clear(), shown.clear(), stripe_of.clear()
+        problem_rows.clear()
+        warning_rows.clear()
         counts.update({s: 0 for s in STATUS})
         counts['waiting'] = len(detail)
         for p in detail:
             name = os.path.basename(p)
             codes = core.find_work_codes(name)
+            relative = os.path.relpath(p, path).replace(os.sep, '/') if path else name
             stripe = 'stripe' if len(order) % 2 else ''
-            iid = tree.insert('', 'end', values=(STATUS['waiting'][0], codes[0] if codes else '—', name, '', ''),
+            iid = tree.insert('', 'end', values=(STATUS['waiting'][0], codes[0] if codes else '—', relative, '', ''),
                               tags=(stripe,))
             rows[p], status_of[iid], stripe_of[iid] = iid, 'waiting', stripe
             order.append(iid)
@@ -141,19 +146,28 @@ def on_progress(event, index, total, path, detail):
         if not stop_event.is_set():
             set_banner('執行中', f"{os.path.basename(path)} ― {'DLsite 查詢' if detail else '修復檔名'}", C['running'])
     elif event == 'result':
-        status, result_text = detail
-        set_status(rows[path], status, result_text)
-        update_counts(index + (status != 'waiting'), total)
+        set_status(rows[path], detail.status, detail)
+        update_counts(index + (detail.status != 'waiting'), total)
 
 
-def set_status(iid, status, result_text=None):
-    label = STATUS[status][1 if preview else 0]
+def set_status(iid, status, result=None):
+    normal, planned, tag = STATUS[status]
     values = list(tree.item(iid, 'values'))
-    values[0] = label
-    if result_text is not None:  # 新名稱 for renamed / repaired items, 原因 for ✖ items
-        values[3] = result_text if status in ('renamed', 'repaired') else ''
-        values[4] = result_text if status == 'problem' else ''
-    tree.item(iid, values=values, tags=(STATUS[status][2], stripe_of[iid]))
+    values[0] = planned if preview else normal
+    if result is not None:
+        values[3] = result.name if status in ('renamed', 'repaired') else ''
+        values[4] = ' · '.join(f'{issue.category}: {issue.detail}'
+                               for issue in (result.problem, result.warning) if issue is not None)
+        if result.problem:
+            problem_rows.add(iid)
+            tag = 'problem'
+        if result.warning:
+            warning_rows.add(iid)
+            if not result.problem:
+                tag = 'warning'
+        if tag in ('warning', 'problem') and status != 'problem':
+            values[0] += ' ⚠'
+    tree.item(iid, values=values, tags=(tag, stripe_of[iid]))
     counts[status_of[iid]] -= 1
     counts[status] += 1
     status_of[iid] = status
@@ -162,7 +176,7 @@ def set_status(iid, status, result_text=None):
     if is_visible(iid):
         if iid not in shown:
             if only_problems.get():
-                # rows only become ✖ in processing order, so a newly visible row belongs at the end
+                # Rows with issues are revealed in processing order.
                 tree.move(iid, '', 'end')
                 shown.add(iid)
             else:
@@ -177,7 +191,7 @@ def filtering():
 
 
 def is_visible(iid):
-    if only_problems.get() and status_of[iid] != 'problem':
+    if only_problems.get() and iid not in problem_rows and iid not in warning_rows:
         return False
     query = search.get().strip().lower()
     return not query or query in ' '.join(tree.item(iid, 'values')[1:]).lower()
@@ -200,10 +214,12 @@ def update_counts(done, total):
     draw_progress(done / total if total else 0, f"{done} / {total} ({pct}%)")
     verb = '將' if preview else '已'
     summary.set(f"{verb}重命名 {counts['renamed']} · {verb}修復 {counts['repaired']} · "
-                f"未變更 {counts['unchanged']} · 未重命名 {counts['problem']}")
-    errors = counts['problem']
-    log_var_text.set("顯示日誌" + (f" ({errors} 個錯誤)" if errors else ''))
-    cbtn_log.configure(style='Error.TCheckbutton' if errors else 'TCheckbutton')
+                f"未變更 {counts['unchanged']} · 未重命名 {len(problem_rows)}")
+    errors, warnings = len(problem_rows), len(warning_rows)
+    issues = [label for count, label in ((errors, f'{errors} 個問題'), (warnings, f'{warnings} 個警告')) if count]
+    log_var_text.set("顯示日誌" + (f" ({'、'.join(issues)})" if issues else ''))
+    cbtn_log.configure(style='Error.TCheckbutton' if errors else
+                       'Warning.TCheckbutton' if warnings else 'TCheckbutton')
 
 
 # -- progress bar (canvas: the text sits inside the bar on every platform) -------------------------------
@@ -300,14 +316,16 @@ def work(path, options):
     try:
         report = core.process(path, options, config, log, progress=progress, stop=stop_event)
         log("\n")
+        messages = []
         if report.stopped is not None:
-            call_in_ui(finish, "提示", '已停止', f"處理了 {report.stopped} 個項目", C['warn'])
-        elif report.problems:
-            call_in_ui(finish, "提示", '完成', f"{len(report.problems)} 個項目未重命名, 請查看列表", C['problem'])
-        elif report.warnings:
-            call_in_ui(finish, "提示", '完成', f"{len(report.warnings)} 個封面下載失敗，請查看日誌", C['warn'])
-        else:
-            call_in_ui(finish, "提示", '完成', "全部處理完成", C['ok'])
+            messages.append(f"處理了 {report.stopped} 個項目")
+        if report.problems:
+            messages.append(f"{len(report.problems)} 個項目未重命名，請查看列表")
+        if report.warnings:
+            messages.append(f"{len(report.warnings)} 個封面下載失敗，請查看日誌")
+        state = '已停止' if report.stopped is not None else '完成'
+        color = C['problem'] if report.problems else C['warn'] if messages else C['ok']
+        call_in_ui(finish, "提示", state, ' · '.join(messages) or "全部處理完成", color)
     except Exception as err:  # never leave the window stuck in the running state
         log(f"**發生錯誤: {err!r}")
         call_in_ui(finish, "錯誤", '錯誤', f"發生錯誤: {err}", C['problem'])
@@ -357,6 +375,7 @@ style.configure('TCheckbutton', indicatorbackground=C['field'], indicatorforegro
 style.map('TCheckbutton', background=[('active', C['bg'])],
           indicatorbackground=[('selected', C['accent']), ('disabled', C['bg'])])
 style.configure('Error.TCheckbutton', foreground=C['problem'])
+style.configure('Warning.TCheckbutton', foreground=C['warn'])
 style.map('TEntry', fieldbackground=[('disabled', C['bg'])])
 style.configure('Card.TFrame', background=C['panel'], relief='solid', borderwidth=1)
 style.configure('Card.TLabel', background=C['panel'])
@@ -486,13 +505,14 @@ list_frame.rowconfigure(0, weight=1)
 tree = ttk.Treeview(list_frame, columns=('status', 'code', 'name', 'new', 'reason'), show='headings', height=8)
 for column, heading, sample, stretch in (('status', '狀態', '✔ 將重命名', False),
                                          ('code', '作品編號', 'RJ01234567', False),
-                                         ('name', '名稱', 'x' * 20, True),
+                                         ('name', '相對路徑', 'x' * 20, True),
                                          ('new', '新名稱', 'x' * 20, True),
                                          ('reason', '原因', 'x' * 16, True)):
     tree.heading(column, text=heading, anchor='w')
     tree.column(column, width=default_font.measure(sample) + 30, minwidth=60, stretch=stretch, anchor='w')
 tree.tag_configure('stripe', background=C['stripe'])  # alternating rows: each row reads clearly across columns
 tree.tag_configure('problem', foreground=C['problem'])
+tree.tag_configure('warning', foreground=C['warn'])
 tree.tag_configure('running', foreground=C['running'])
 tree.tag_configure('ok', foreground=C['ok'])
 tree_scroll = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=tree.yview)
