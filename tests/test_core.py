@@ -680,6 +680,25 @@ class ApiFailureTest(ClientMixin, unittest.TestCase):
     def test_api_format_changed(self):
         self.assert_full_from_page(self.run_failure(FakeResponse(200, [{'name': 'x'}])))
 
+    def test_wrong_product_and_invalid_date_use_dlsite_fallback(self):
+        for row in (PRODUCT['RJ01386956'], dict(PRODUCT['RJ01671271'], regist_date={'date': '2026-08-19'})):
+            with self.subTest(row=row['workno']):
+                self.assert_full_from_page(self.run_failure(FakeResponse(200, [row])))
+
+    def test_product_selects_requested_entry(self):
+        code = 'RJ01671271'
+        rows = [PRODUCT['RJ01386956'], PRODUCT[code]]
+        client = self.client(product=[FakeResponse(200, rows)])
+        self.assertEqual(client.fetch(code).fields['title'], PRODUCT[code]['work_name'])
+
+    def test_invalid_basic_response_continues_to_work_page(self):
+        code = 'RJ01671271'
+        for product in (FakeResponse(500), FakeResponse(200, [])):
+            with self.subTest(product=product.status_code):
+                client = self.client(product=[product], info=[FakeResponse(200, None)],
+                                     page=[page_response(code)])
+                self.assert_full_from_page(client.fetch(code))
+
     def test_api_blocked_then_page(self):
         self.assert_full_from_page(self.run_failure(FakeResponse(403)))   # back-off -> still 403 (queue empty->404)
 
