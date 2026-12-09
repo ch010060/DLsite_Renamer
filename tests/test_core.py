@@ -275,6 +275,43 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual([p.category for p in report.problems], ['conflict'])
         self.assertIn('RJ123456.zip', self.tree())
 
+    def test_preview_matches_real_collisions_and_released_names(self):
+        self.config.templates['rj'] = 'title workno'
+        # RJ222222 moves away before RJ333333 claims its old name.
+        for name in ('RJ111111.zip', 'RJ111111 extra.zip', 'RJ222222 RJ333333.zip',
+                     'RJ333333.zip', 'RJ444444.zip', 'Existing RJ444444.zip'):
+            self.touch(name)
+        fetcher = FakeFetcher({code: dict(FIELDS, title=title) for code, title in (
+            ('RJ111111', 'Same'), ('RJ222222', 'Moved'),
+            ('RJ333333', 'RJ222222'), ('RJ444444', 'Existing'),
+        )})
+        before = self.tree()
+        preview = self.run_process(fetcher, dry_run=True)
+        self.assertEqual(self.tree(), before)
+        actual = self.run_process(fetcher)
+        self.assertEqual(preview, actual)
+        self.assertEqual([p.category for p in actual.problems], ['conflict', 'conflict'])
+        self.assertEqual(actual.renamed, 3)
+
+    def test_hard_link_is_a_separate_occupied_name(self):
+        self.config.templates['rj'] = 'title workno'
+        self.touch('RJ222222 RJ333333.zip')
+        self.touch('RJ333333.zip')
+        src = Path(self.root, 'RJ222222 RJ333333.zip')
+        dst = Path(self.root, 'Moved RJ222222.zip')
+        try:
+            os.link(src, dst)
+        except OSError as err:
+            self.skipTest(f'Filesystem cannot create hard links: {err}')
+        fetcher = FakeFetcher({'RJ222222': dict(FIELDS, title='Moved'),
+                               'RJ333333': dict(FIELDS, title='RJ222222')})
+        preview = self.run_process(fetcher, dry_run=True)
+        actual = self.run_process(fetcher)
+        self.assertEqual(preview, actual)
+        self.assertEqual([(p.code, p.category) for p in actual.problems],
+                         [('RJ222222', 'conflict'), ('RJ333333', 'conflict')])
+        self.assertEqual(self.tree(), ['Moved RJ222222.zip', 'RJ222222 RJ333333.zip', 'RJ333333.zip'])
+
     def test_nfd_name_is_renamed_to_nfc(self):
         self.touch(NFD('ガイド.txt'))
         report = self.run_process(FakeFetcher({}))
