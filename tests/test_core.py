@@ -1007,6 +1007,31 @@ class AsmrOneTest(unittest.TestCase):
 
 
 class ConfigTest(unittest.TestCase):
+    def test_invalid_values_keep_other_settings(self):
+        for key, value, fallback in (
+            ('asmr_one_fallback', 'false', False),
+            ('asmr_one_fallback', 'true', False),
+            ('request_delay', -1, core.DEFAULT_REQUEST_DELAY),
+            ('request_delay', float('inf'), core.DEFAULT_REQUEST_DELAY),
+            ('request_delay', float('nan'), core.DEFAULT_REQUEST_DELAY),
+            ('request_delay', True, core.DEFAULT_REQUEST_DELAY),
+            ('max_name_bytes', 1.5, core.DEFAULT_MAX_NAME_BYTES),
+            ('max_name_bytes', 0, core.DEFAULT_MAX_NAME_BYTES),
+            ('max_name_bytes', True, core.DEFAULT_MAX_NAME_BYTES),
+        ):
+            with self.subTest(key=key, value=value), tempfile.TemporaryDirectory() as root:
+                config = {'replace_rules': [{'type': 'rj', 'to': 'title workno'}]}
+                config.update(request_delay=0, max_name_bytes=143, asmr_one_fallback=False)
+                config[key] = value
+                Path(root, 'config.json').write_text(json.dumps(config), encoding='utf-8')
+                messages = []
+                loaded = core.load_config(root, messages.append)
+                self.assertEqual(loaded.template_for('RJ123456'), 'title workno')
+                config[key] = fallback
+                for setting in ('request_delay', 'max_name_bytes', 'asmr_one_fallback'):
+                    self.assertEqual(getattr(loaded, setting), config[setting])
+                self.assertTrue(any(key in msg for msg in messages))
+
     def test_bad_json_uses_defaults(self):
         d = tempfile.mkdtemp()
         try:
