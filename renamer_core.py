@@ -398,7 +398,7 @@ class SourceError(Exception):
 
 
 DEFAULT_SITE = {'RJ': 'maniax', 'RE': 'maniax', 'BJ': 'books', 'VJ': 'pro'}  # when basic info is unavailable
-_WORK_PAGE_PATH = re.compile(r'/[\w-]+/(?:work|announce)/=/product_id/(\w+)\.html')
+_WORK_PAGE_PATH = re.compile(r'/[\w-]+/(?:work|announce)/=/product_id/(\w+)\.html/?')
 
 
 def _valid_product(w):
@@ -862,15 +862,14 @@ def with_asmr_one(code, info, template, asmr, cache, log, want_cover=False):
     """Second fallback (Phase 7): fill what DLsite could not give from ASMR.ONE.
 
     - DLsite data cannot satisfy the template -> preserve DLsite fields and fill from ASMR.ONE where possible.
-    - DLsite gave full data for a voice/music work but no CV (template uses cv) and/or no cover (want_cover)
-      -> only those from ASMR.ONE (other work types are not on ASMR.ONE, so they are not asked).
+    - For voice/music works, fill CV or cover if the template or cover option needs it.
     """
     if asmr is None or code[:2] not in ASMR_ONE_PREFIXES:
         return info
     full = info.status == 200 and not info.partial
     base = info.fields if info.status == 200 and info.fields else {}
     voice = base.get('type') in ASMR_ONE_TYPES
-    need_cv = full and voice and not base.get('cv') and 'cv' in KEYWORDS.findall(template)
+    need_cv = voice and not base.get('cv') and 'cv' in KEYWORDS.findall(template)
     need_cover = (not full or voice) and want_cover and not base.get('img_url')
     missing = set(missing_fields(template, base))
     fillable = missing - ({'author', 'circle'} if base.get('translation') else {'author'})
@@ -1002,11 +1001,14 @@ def iter_entries(root, recursive):
 
 
 def conflicts(src, dst):
-    """True if dst is a different, existing file (NFC/NFD- and case-only renames on macOS are fine)."""
+    """True if dst is an existing entry distinct from the source name."""
     if not os.path.lexists(dst):
         return False
     try:
-        return not os.path.samefile(src, dst)
+        if not os.path.samefile(src, dst):
+            return True
+        # A separate directory entry can point to the same inode through a hard link.
+        return os.path.basename(dst) in os.listdir(os.path.dirname(dst) or '.')
     except OSError:
         return True
 
