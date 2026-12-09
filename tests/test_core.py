@@ -7,6 +7,7 @@ import tempfile
 import unicodedata
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 import renamer_core as core  # noqa: E402
@@ -274,6 +275,48 @@ class ProcessTest(unittest.TestCase):
         report = self.run_process(FakeFetcher({'RJ123456': dict(FIELDS, title='Work')}))
         self.assertEqual([p.category for p in report.problems], ['conflict'])
         self.assertIn('RJ123456.zip', self.tree())
+
+    def test_destination_created_after_conflict_check_is_preserved(self):
+        self.config.templates['rj'] = 'workno title'
+        original_check = core.conflicts
+        for suffix in ('.zip', ''):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as root:
+                source = Path(root, 'RJ123456' + suffix)
+                target = Path(root, 'RJ123456 Work' + suffix)
+                if suffix:
+                    source.write_bytes(b'original')
+                else:
+                    source.mkdir()
+                    (source / 'payload').write_bytes(b'original')
+
+                def check_and_create(src, dst):
+                    occupied = original_check(src, dst)
+                    if not occupied:
+                        if suffix:
+                            target.write_bytes(b'new arrival')
+                        else:
+                            target.mkdir()
+                    return occupied
+
+                fetcher = FakeFetcher({'RJ123456': dict(FIELDS, title='Work')})
+                with patch.object(core, 'conflicts', side_effect=check_and_create):
+                    report = core.process(root, core.Options(), self.config, self.log.append, fetcher, delay=0)
+                self.assertEqual([p.category for p in report.problems], ['conflict'])
+                self.assertEqual(report.renamed, 0)
+                if suffix:
+                    self.assertEqual((source.read_bytes(), target.read_bytes()), (b'original', b'new arrival'))
+                else:
+                    self.assertEqual((source / 'payload').read_bytes(), b'original')
+                    self.assertEqual(list(target.iterdir()), [])
+
+    def test_case_only_rename_keeps_payload(self):
+        self.config.templates['rj'] = 'workno title'
+        src = Path(self.root, 'rj123456 Work.zip')
+        src.write_bytes(b'payload')
+        report = self.run_process(FakeFetcher({'RJ123456': dict(FIELDS, title='Work')}))
+        self.assertEqual(self.tree(), ['RJ123456 Work.zip'])
+        self.assertEqual((report.renamed, report.problems), (1, []))
+        self.assertEqual(Path(self.root, 'RJ123456 Work.zip').read_bytes(), b'payload')
 
     def test_preview_matches_real_collisions_and_released_names(self):
         self.config.templates['rj'] = 'title workno'

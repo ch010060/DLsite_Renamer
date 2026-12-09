@@ -8,6 +8,8 @@ import math
 import os
 import random
 import re
+import sys
+import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass, field, replace
@@ -1021,6 +1023,59 @@ def conflicts(src, dst):
         return True
 
 
+def _rename_exclusive(src, dst):
+    """Rename within a filesystem, failing atomically if the destination is occupied."""
+    if os.name == 'nt':
+        os.rename(src, dst)
+        return
+
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    source, target = os.fsencode(src), os.fsencode(dst)
+    if sys.platform == 'darwin' and hasattr(libc, 'renamex_np'):
+        result = libc.renamex_np(source, target, 4)  # RENAME_EXCL
+    elif sys.platform.startswith('linux') and hasattr(libc, 'renameat2'):
+        result = libc.renameat2(-100, source, -100, target, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, 'atomic no-overwrite rename is unavailable', str(dst))
+    if result != 0:
+        number = ctypes.get_errno()
+        if number in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+            raise OSError(number, 'filesystem rejected atomic no-overwrite rename', str(dst))
+        raise OSError(number, os.strerror(number), str(src), None, str(dst))
+
+
+def _rename_entry(src, dst):
+    try:
+        _rename_exclusive(src, dst)
+        return
+    except FileExistsError:
+        source = unicodedata.normalize('NFC', src).casefold()
+        target = unicodedata.normalize('NFC', dst).casefold()
+        if source != target or not os.path.lexists(dst) or conflicts(src, dst):
+            raise
+
+    # Some filesystems return EEXIST for an alias of the source. Stage the entry
+    # on the same filesystem so the final move still cannot overwrite anything.
+    staging = tempfile.mkdtemp(prefix='.dlsite-rename-', dir=os.path.dirname(src) or '.')
+    staged = os.path.join(staging, 'entry')
+    try:
+        _rename_exclusive(src, staged)
+        try:
+            _rename_exclusive(staged, dst)
+        except OSError as err:
+            try:
+                _rename_exclusive(staged, src)
+            except OSError as rollback:
+                raise OSError(f'rename and rollback failed: {err}; source retained at {staged}') from rollback
+            raise
+    finally:
+        try:
+            os.rmdir(staging)
+        except OSError:
+            pass  # Keep a staged entry available for recovery if rollback failed.
+
+
 def list_items(root, recursive):
     """Paths the run will visit, in processing order (hidden/system entries and broken symlinks left out)."""
     items = []
@@ -1116,6 +1171,11 @@ def _process_item(src, directory, name, codes, code, options, config, log, fetch
         occupied = preview_paths[dst_key] and src_key != dst_key
     else:
         occupied = conflicts(src, dst)
+    if not occupied and preview_paths is None:
+        try:
+            _rename_entry(src, dst)
+        except FileExistsError:
+            occupied = True
     if occupied:
         log(f"**目標已存在, 跳過: {new_name}")
         report.add(code, 'conflict', f'another item is already named "{new_name}"', src)
@@ -1125,9 +1185,7 @@ def _process_item(src, directory, name, codes, code, options, config, log, fetch
         log(f"  標題已縮短以符合 {config.max_name_bytes} bytes 限制")
         report.shortened += 1
     log(f"  {'[預覽] ' if options.dry_run else ''}{label}: {name}\n    -> {new_name}")
-    if preview_paths is None:
-        os.rename(src, dst)
-    else:
+    if preview_paths is not None:
         # shortcut: virtual aliases follow os.path.normcase, extend if supporting custom share collation.
         preview_paths[src_key] = False
         preview_paths[dst_key] = True
