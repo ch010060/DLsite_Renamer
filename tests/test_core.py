@@ -738,6 +738,22 @@ class ApiFailureTest(ClientMixin, unittest.TestCase):
         with self.assertRaises(core.BatchAborted):
             c.fetch('RJ333333')                  # still failing after the pause -> stop
 
+    def test_partial_result_survives_batch_abort_and_is_cached(self):
+        codes = ('RJ111111', 'RJ222222', 'RJ333333')
+        c = self.client(product=[FakeResponse(500)] * 3,
+                        info=[FakeResponse(200, {code: {'work_name': 'Basic'}}) for code in codes],
+                        page=[FakeResponse(500)] * 3)
+        with tempfile.TemporaryDirectory() as root:
+            for name in (*(f'{code}.zip' for code in codes), 'RJ333333.7z', 'RJ444444.zip'):
+                Path(root, name).touch()
+            report = core.process(root, core.Options(), core.Config(), self.logs.append, c, delay=0)
+            self.assertEqual(sorted(p.name for p in Path(root).iterdir()),
+                             ['RJ111111 Basic.zip', 'RJ222222 Basic.zip', 'RJ333333 Basic.7z',
+                              'RJ333333 Basic.zip', 'RJ444444.zip'])
+        self.assertEqual([(p.code, p.category) for p in report.problems], [('RJ444444', 'unavailable')])
+        self.assertEqual(sum(s.calls.count('info') for s in self.sessions), 3)
+        self.assertEqual(self.sleeps, [300])
+
     def test_network_down(self):
         def factory():
             class Down:
