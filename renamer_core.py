@@ -4,6 +4,7 @@ The design notes are in scratchpad.md (sections 1.1 - 1.11).
 """
 import errno
 import json
+import math
 import os
 import random
 import re
@@ -270,15 +271,33 @@ def load_config(basedir, log):
             else:
                 log("**模板格式錯誤: 模板中必須包含\"workno\"!")
                 log("  使用默認命名模板: " + DEFAULT_TEMPLATE.strip() + "\n")
-        if 'max_name_bytes' in config:
-            cfg.max_name_bytes = int(config['max_name_bytes'])
-        if 'request_delay' in config:
-            cfg.request_delay = float(config['request_delay'])
-        if 'asmr_one_fallback' in config:
-            cfg.asmr_one_fallback = bool(config['asmr_one_fallback'])
     except (OSError, ValueError, TypeError, AttributeError) as err:
         log(f"**配置文件讀取失敗, 使用默認設定: {err}\n")
         return Config()
+
+    if 'max_name_bytes' in config:
+        value = config['max_name_bytes']
+        try:
+            limit = int(value) if isinstance(value, str) else value
+            if type(limit) is not int or limit < 1:
+                raise ValueError
+            cfg.max_name_bytes = limit
+        except ValueError:
+            log(f"**max_name_bytes 必須是正整數，使用預設值 {cfg.max_name_bytes}")
+    if 'request_delay' in config:
+        value = config['request_delay']
+        try:
+            delay = float(value)
+            if isinstance(value, bool) or not math.isfinite(delay) or delay < 0:
+                raise ValueError
+            cfg.request_delay = delay
+        except (TypeError, ValueError, OverflowError):
+            log(f"**request_delay 必須是有限的非負數，使用預設值 {cfg.request_delay}")
+    if 'asmr_one_fallback' in config:
+        value = config['asmr_one_fallback']
+        cfg.asmr_one_fallback = value is True
+        if not isinstance(value, bool):
+            log("**asmr_one_fallback 必須是 JSON 布林值，已停用 ASMR.ONE")
     return cfg
 
 
