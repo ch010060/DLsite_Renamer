@@ -38,6 +38,16 @@ STATUS = {
     'problem': ('✖ 未重命名', '✖ 未重命名', 'problem'),
 }
 OPTION_DEFAULTS = {'deltext': 1, 'dlcover': 1, 'recursive': 0, 'dryrun': 0}
+ACTIVITY_BANNERS = {
+    'scanning': ('掃描中', '正在掃描資料夾…', 'running'),
+    'lookup': ('查詢中', '正在查詢 {source}…', 'running'),
+    'retry': ('退避中', '{source} 將在 {seconds:.0f} 秒後重試', 'warn'),
+    'cooldown': ('冷卻中', '{source} 正在冷卻，等待 {seconds:.0f} 秒', 'warn'),
+    'paused': ('暫停查詢', '{source} 停查，冷卻後可用符合條件的項目試查', 'warn'),
+    'fallback': ('備援中', '正在查詢備援來源 {source}…', 'running'),
+    'probe': ('試查中', '正在確認 {source} 是否恢復…', 'running'),
+    'restored': ('已恢復', '已恢復 {source} 查詢', 'ok'),
+}
 
 # Tk is not thread-safe: the worker thread never touches widgets. It puts messages on this queue,
 # and the main thread (pump_ui) applies them.
@@ -62,6 +72,7 @@ list_root = None
 filter_id = None
 filter_query = ''
 filter_issues = False
+source_restored = False
 preview = False   # the current run is a dry-run
 
 
@@ -73,6 +84,11 @@ def log(message):
 def progress(*event):
     """Thread-safe progress callback for core.process."""
     ui_queue.put(('progress', event))
+
+
+def activity(event):
+    """Queue a typed scan or source update from the worker."""
+    ui_queue.put(('activity', event))
 
 
 def call_in_ui(func, *args):
@@ -96,6 +112,8 @@ def pump_ui():
                 append_log(item[1])
             elif item[0] == 'progress':
                 on_progress(*item[1])
+            elif item[0] == 'activity':
+                on_activity(item[1])
             else:
                 item[1](*item[2])
     except queue.Empty:
@@ -163,7 +181,7 @@ def on_progress(event, index, total, path, detail):
         if is_visible(iid):
             tree.see(iid)
         if not stop_event.is_set():
-            set_banner('執行中', f"{os.path.basename(path)} ― {'DLsite 查詢' if detail else '修復檔名'}", C['running'])
+            set_banner('執行中', os.path.basename(path), C['running'])
     elif event == 'result':
         set_status(rows[path], detail.status, detail)
         update_counts(index + (detail.status != 'waiting'), total)
@@ -290,6 +308,16 @@ def set_banner(state, message, color):
     current.set(message)
 
 
+def on_activity(event):
+    global source_restored
+    if stop_event.is_set():
+        return
+    if event.kind in ('scanning', 'cooldown', 'paused', 'restored'):
+        source_restored = event.kind == 'restored'
+    state, template, color = ACTIVITY_BANNERS[event.kind]
+    set_banner(state, template.format(source=event.source, seconds=event.seconds), C[color])
+
+
 def toggle_log():
     if log_open.get():
         log_frame.grid()
@@ -314,7 +342,7 @@ def set_running(running):
 
 
 def start():
-    global preview, worker
+    global preview, worker, source_restored
     if worker is not None or closing:
         return
     path = folder.get().strip()
@@ -326,6 +354,7 @@ def start():
     options = core.Options(delete_brackets=bool(deltext.get()), download_cover=bool(dlcover.get()),
                            recursive=bool(recursive.get()), dry_run=preview)
     stop_event.clear()
+    source_restored = False
     set_running(True)
     set_banner('執行中', "準備中…", C['running'])
     worker = threading.Thread(target=work, args=(path, options))
@@ -362,7 +391,7 @@ def wait_for_close():
 def work(path, options):
     """Worker thread: no Tk calls here, only log() / progress() / call_in_ui()."""
     try:
-        report = core.process(path, options, config, log, progress=progress, stop=stop_event)
+        report = core.process(path, options, config, log, progress=progress, stop=stop_event, activity=activity)
         log("\n")
         messages = []
         if report.stopped is not None:
@@ -388,6 +417,8 @@ def finish(title, state, message, color):
         return
     worker = None
     set_running(False)
+    if source_restored:
+        message += " · DLsite 已恢復查詢"
     set_banner(state, message, color)
     messagebox.showinfo(title=title, message=f"{state}: {message}")
 
