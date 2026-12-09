@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unicodedata
 import unittest
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 import renamer_core as core  # noqa: E402
@@ -229,7 +230,7 @@ class ProcessTest(unittest.TestCase):
         return core.process(self.root, core.Options(**opts), self.config, self.log.append, fetcher, delay=0)
 
     def tree(self):
-        return sorted(os.path.relpath(os.path.join(d, n), self.root)
+        return sorted((Path(d, n).relative_to(self.root)).as_posix()
                       for d, ds, fs in os.walk(self.root) for n in ds + fs)
 
     def test_recursive_does_not_rename_children_with_parent_code(self):
@@ -242,7 +243,7 @@ class ProcessTest(unittest.TestCase):
 
     def test_dry_run_changes_nothing(self):
         self.touch('RJ123456.zip')
-        self.touch('a"b".txt')
+        self.touch('a“b”.txt')
         os.mkdir(os.path.join(self.root, 'RJ01386956'))
         fetcher = FakeFetcher({'RJ123456': FIELDS, 'RJ01386956': dict(FIELDS, img_url='http://x')})
         before = self.tree()
@@ -300,7 +301,7 @@ class ProcessTest(unittest.TestCase):
 
     def test_hidden_and_system_folders_not_entered(self):  # PR #1 review (Codex P2) + Synology @eaDir
         self.touch('.git', 'refs', 'heads', 'ｶﾞｲﾄﾞ')
-        self.touch('.git', 'objects', 'note "x".txt')
+        self.touch('.git', 'objects', 'note “x”.txt')
         self.touch('@eaDir', 'RJ123456.zip@SynoEAStream')
         self.touch('@eaDir', 'RJ123456.zip', 'SYNOPHOTO_THUMB_M.jpg')
         self.touch('#recycle', 'RJ123456.zip')
@@ -319,7 +320,7 @@ class ProcessTest(unittest.TestCase):
 
     def test_bottom_up_order_kept(self):
         self.touch('A', 'B', 'f.txt')
-        order = [os.path.relpath(os.path.join(d, n), self.root) for d, n in core.iter_entries(self.root, True)]
+        order = [Path(d, n).relative_to(self.root).as_posix() for d, n in core.iter_entries(self.root, True)]
         self.assertLess(order.index('A/B/f.txt'), order.index('A/B'))
         self.assertLess(order.index('A/B'), order.index('A'))
 
@@ -363,11 +364,11 @@ class ProcessTest(unittest.TestCase):
         self.assertTrue(any('已停止' in line for line in self.log))
 
     def test_hidden_files_skipped(self):
-        self.touch('._RJ123456"x".zip')
+        self.touch('._RJ123456“x”.zip')
         fetcher = FakeFetcher({'RJ123456': FIELDS})
         self.run_process(fetcher)
         self.assertEqual(fetcher.calls, [])
-        self.assertEqual(self.tree(), ['._RJ123456"x".zip'])
+        self.assertEqual(self.tree(), ['._RJ123456“x”.zip'])
 
     def test_cover_downloaded_into_folder(self):
         os.mkdir(os.path.join(self.root, 'RJ123456'))
@@ -376,7 +377,7 @@ class ProcessTest(unittest.TestCase):
         self.assertIn('RJ123456 W (CV. 三橋渡,他)/cover.jpg', self.tree())
 
     def test_aborted_batch_lists_remaining_works(self):
-        for n in ('RJ111111.zip', 'RJ222222.zip', 'RJ333333.zip', 'note "x".txt'):
+        for n in ('RJ111111.zip', 'RJ222222.zip', 'RJ333333.zip', 'note “x”.txt'):
             self.touch(n)
 
         class AbortingFetcher(FakeFetcher):
