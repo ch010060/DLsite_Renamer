@@ -138,7 +138,7 @@ def on_progress(event, index, total, path, detail):
     elif event == 'result':
         status, result_text = detail
         set_status(rows[path], status, result_text)
-        update_counts(index + 1, total)
+        update_counts(index + (status != 'waiting'), total)
 
 
 def set_status(iid, status, result_text=None):
@@ -265,7 +265,7 @@ def start():
 def stop():
     stop_event.set()
     stop_btn.config(state=tk.DISABLED)
-    set_banner('停止中', "完成目前項目後停止…", C['warn'])
+    set_banner('停止中', "正在停止查詢…", C['warn'])
 
 
 def work(path, options):
