@@ -10,6 +10,7 @@ import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
+from urllib.parse import parse_qs, urlsplit
 
 # ---------------------------------------------------------------------------
 # Work code (scratchpad 1.1, verified against DLsite 2026-11-11)
@@ -376,17 +377,26 @@ class SourceError(Exception):
 
 
 DEFAULT_SITE = {'RJ': 'maniax', 'RE': 'maniax', 'BJ': 'books', 'VJ': 'pro'}  # when basic info is unavailable
-_WORK_PAGE_URL = re.compile(r'https://www\.dlsite\.com/[\w-]+/(work|announce)/=/product_id/(\w+)\.html')
+_WORK_PAGE_PATH = re.compile(r'/[\w-]+/(?:work|announce)/=/product_id/(\w+)\.html/?')
 
 
 def _valid_product(w):
     return isinstance(w, dict) and 'work_name' in w and 'maker_name' in w
 
 
+def _work_page_code(url, code):
+    parts = urlsplit(url or '')
+    if parts.scheme != 'https' or parts.netloc != 'www.dlsite.com':
+        return None
+    match = _WORK_PAGE_PATH.fullmatch(parts.path)
+    if match and (match[1] == code or parse_qs(parts.query).get('translation') == [code]):
+        return match[1]
+    return None
+
+
 def is_work_page(url, code):
-    """The final URL after redirects is this work's DLsite page (a translation may show its parent page)."""
-    m = _WORK_PAGE_URL.match(url or '')
-    return bool(m) and (m.group(2) == code or f'translation={code}' in url)
+    """The final URL after redirects represents this code or its translation's parent page."""
+    return _work_page_code(url, code) is not None
 
 
 _PAGE_CIRCLE_LABELS = ('サークル名', 'ブランド名', '出版社名')
@@ -583,8 +593,11 @@ class DlsiteClient:
         if r.status_code in (404, 410):
             return None
         self._check(r)
-        if not is_work_page(getattr(r, 'url', url), code):
+        page_code = _work_page_code(getattr(r, 'url', url), code)
+        if page_code is None:
             return None  # redirected somewhere else (another site, a top page): not this work's data
+        if page_code != code:
+            return {'translation': True}
         try:
             return parse_work_page(r.content)
         except ImportError:
@@ -627,6 +640,11 @@ class DlsiteClient:
         url = WORK_PAGE.format(site=site, code=code)
 
         if page:
+            if page.get('translation'):
+                fields = dict(info or {}, site_id=site, translation=True)
+                reason = "translation redirects to its original work; only code-specific basic info is usable"
+                self._service_ok()
+                return WorkInfo(200, url, fields, partial=reason)
             fields = dict(page, site_id=site)
             reason = 'product API unavailable; data from the web page'
             if info:  # title always from the input code itself; fill gaps from basic info
@@ -637,6 +655,7 @@ class DlsiteClient:
                     # A translation's page shows the ORIGINAL circle, but the rule is the input code's own
                     # maker, which only the product API has: leave it unknown rather than write another circle.
                     fields['circle'] = None
+                    fields['translation'] = True
                     reason += "; a translation's own circle is only in the product API"
             self._service_ok()
             return WorkInfo(200, url, fields, partial=reason)

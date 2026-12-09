@@ -641,6 +641,9 @@ class WebPageTest(unittest.TestCase):
     def test_is_work_page(self):
         self.assertTrue(core.is_work_page('https://www.dlsite.com/maniax/work/=/product_id/RJ01386956.html', 'RJ01386956'))
         self.assertTrue(core.is_work_page(PAGES['RJ01700000']['url'], 'RJ01700000'))  # translation -> parent page
+        own = 'https://www.dlsite.com/maniax/work/=/product_id/RJ01386956.html/'
+        self.assertTrue(core.is_work_page(own, 'RJ01386956'))
+        self.assertFalse(core.is_work_page(own + '?translation=RJ017000000', 'RJ01700000'))
         for url in ('https://www.comipo.app/product/BJ200000', 'https://www.dlsite.com/home/',
                     'https://www.dlsite.com/maniax/work/=/product_id/RJ01386957.html', ''):
             self.assertFalse(core.is_work_page(url, 'RJ01386956'), url)
@@ -678,6 +681,21 @@ class ApiFailureTest(ClientMixin, unittest.TestCase):
                         page=[page_response(code)])
         info = c.fetch(code)
         self.assertEqual(info.fields['title'], PRODUCT[code]['work_name'])
+
+    def test_translation_without_basic_info_does_not_use_parent_metadata(self):
+        code = 'RJ01700000'
+        c = self.client(product=[FakeResponse(404)], info=[FakeResponse(500)],
+                        page=[page_response(code)])
+        info = c.fetch(code)
+        self.assertTrue(info.fields['translation'])
+        self.assertEqual(core.missing_fields('workno title circle', info.fields), ['title', 'circle'])
+
+        asmr = core.AsmrOneClient(session_factory=lambda: AsmrSession({
+            'api.asmr-200.com': [FakeResponse(200, dict(ASMR['RJ105661'], source_id=code))]
+        }))
+        merged = core.with_asmr_one(code, info, 'workno title circle', asmr, {}, lambda _: None)
+        self.assertEqual(merged.fields['title'], ASMR['RJ105661']['title'])
+        self.assertEqual(core.missing_fields('workno title circle', merged.fields), ['circle'])
 
     def test_translation_circle_unknown(self):
         code = 'RJ01552342'  # 【繁体中文版】; product API maker みんなで翻訳, page shows the original circle えもこ本舗
