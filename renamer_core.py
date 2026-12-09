@@ -311,8 +311,6 @@ PRODUCT_URL = 'https://www.dlsite.com/maniax/api/=/product.json'
 INFO_URL = 'https://www.dlsite.com/maniax/product/info/ajax'
 WORK_PAGE = 'https://www.dlsite.com/{site}/work/=/product_id/{code}.html'
 BLOCKED_STATUSES = (403, 429, 503, 529)
-FALLBACK_UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
-               '(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36')
 GAME_TYPES = ["アクション", "クイズ", "アドベンチャー", "ロールプレイング", "テーブル", "デジタルノベル",
               "シミュレーション", "タイピング", "シューティング", "パズル", "その他ゲーム"]
 AGE_LABELS = {1: '全年齢', 2: 'R-15', 3: 'R18'}  # same text the work pages show
@@ -483,7 +481,6 @@ class DlsiteClient:
         self.log, self.sleep = log, sleep
         self.backoff, self.block_limit, self.cooldown, self.timeout = backoff, block_limit, cooldown, timeout
         self._session_factory = session_factory or self._make_session
-        self._ua = None
         self.blocked_streak = 0      # works in a row without full data (any source)
         self.cooled_down = False
         self.api_failures = 0        # product API failures in a row
@@ -492,17 +489,6 @@ class DlsiteClient:
         self.session = self._session_factory()
 
     # -- session -----------------------------------------------------------
-    def _user_agent(self):
-        try:
-            if self._ua is None:
-                from fake_useragent import UserAgent
-                self._ua = UserAgent(browsers=['Chrome', 'Edge', 'Firefox', 'Safari'],
-                                     os=['Windows', 'Mac OS X'], platforms='desktop')
-            return self._ua.random
-        except Exception:
-            self._ua = False
-            return FALLBACK_UA
-
     def _make_session(self):
         import requests
         from requests.adapters import HTTPAdapter
@@ -513,7 +499,6 @@ class DlsiteClient:
                       respect_retry_after_header=True, raise_on_status=False)
         session.mount('https://', HTTPAdapter(max_retries=retry))
         session.headers.update({
-            'User-Agent': self._user_agent() if self._ua is not False else FALLBACK_UA,
             'Accept': 'application/json, text/javascript, */*; q=0.01',
             'Accept-Language': 'ja,en;q=0.8',
             'Referer': 'https://www.dlsite.com/',
@@ -812,7 +797,7 @@ class AsmrOneClient:
     def _make_session():
         import requests
         session = requests.Session()
-        session.headers.update({'User-Agent': FALLBACK_UA, 'Accept': 'application/json',
+        session.headers.update({'Accept': 'application/json',
                                 'Referer': 'https://asmr.one/', 'Origin': 'https://asmr.one'})
         return session
 
