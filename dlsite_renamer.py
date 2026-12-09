@@ -1,4 +1,5 @@
 from tkinter import filedialog, messagebox, ttk
+from bisect import bisect_left
 import tkinter.font as tkfont
 import tkinter as tk
 import threading
@@ -7,6 +8,7 @@ import json
 import sys
 import os
 import tempfile
+import time
 
 import renamer_core as core
 
@@ -46,13 +48,20 @@ closing = False
 pump_id = None
 rows = {}         # path -> tree item id
 order = []        # tree item ids in processing order
+row_index = {}
+row_search = {}
 status_of = {}    # tree item id -> status
-shown = set()     # tree item ids currently attached (visible) in the list
+visible_indices = []
 problem_rows = set()
 warning_rows = set()
-stripe_of = {}    # tree item id -> row stripe tag ('' or 'stripe')
 counts = {s: 0 for s in STATUS}  # rows per status, kept up to date by set_status (no rescans)
-PUMP_BATCH = 300  # queued messages handled per pump, so a burst of events cannot freeze the window
+PUMP_BATCH = 300
+UI_SLICE_SECONDS = 0.012
+pending_rows = None
+list_root = None
+filter_id = None
+filter_query = ''
+filter_issues = False
 preview = False   # the current run is a dry-run
 
 
@@ -73,8 +82,15 @@ def call_in_ui(func, *args):
 
 def pump_ui():
     global pump_id
+    deadline = time.perf_counter() + UI_SLICE_SECONDS
     try:
         for _ in range(PUMP_BATCH):
+            if pending_rows is not None:
+                populate_rows(deadline)
+                if pending_rows is not None:
+                    break
+            if time.perf_counter() >= deadline:
+                break
             item = ui_queue.get_nowait()
             if item[0] == 'log':
                 append_log(item[1])
@@ -131,36 +147,50 @@ def save_settings():
 
 # -- work list ---------------------------------------------------------------------------------------
 def on_progress(event, index, total, path, detail):
+    global pending_rows, list_root
     if event == 'begin':
-        tree.delete(*tree.get_children())
-        rows.clear(), order.clear(), status_of.clear(), shown.clear(), stripe_of.clear()
-        problem_rows.clear()
-        warning_rows.clear()
+        if order:
+            tree.delete(*order)
+        for collection in (rows, order, status_of, row_index, row_search, visible_indices, problem_rows, warning_rows):
+            collection.clear()
         counts.update({s: 0 for s in STATUS})
         counts['waiting'] = len(detail)
-        for p in detail:
-            name = os.path.basename(p)
-            codes = core.find_work_codes(name)
-            relative = os.path.relpath(p, path).replace(os.sep, '/') if path else name
-            stripe = 'stripe' if len(order) % 2 else ''
-            iid = tree.insert('', 'end', values=(STATUS['waiting'][0], codes[0] if codes else '—', relative, '', ''),
-                              tags=(stripe,))
-            rows[p], status_of[iid], stripe_of[iid] = iid, 'waiting', stripe
-            order.append(iid)
-            shown.add(iid)
-        if filtering():
-            apply_filter()
+        pending_rows, list_root = iter(detail), path
         update_counts(0, total)
     elif event == 'start':
         iid = rows[path]
         set_status(iid, 'running')
-        if iid in shown:
+        if is_visible(iid):
             tree.see(iid)
         if not stop_event.is_set():
             set_banner('執行中', f"{os.path.basename(path)} ― {'DLsite 查詢' if detail else '修復檔名'}", C['running'])
     elif event == 'result':
         set_status(rows[path], detail.status, detail)
         update_counts(index + (detail.status != 'waiting'), total)
+
+
+def populate_rows(deadline):
+    global pending_rows
+    for _ in range(PUMP_BATCH):
+        path = next(pending_rows, None)
+        if path is None:
+            pending_rows = None
+            return
+        name = os.path.basename(path)
+        codes = core.find_work_codes(name)
+        relative = os.path.relpath(path, list_root).replace(os.sep, '/') if list_root else name
+        index = len(order)
+        values = (STATUS['waiting'][0], codes[0] if codes else '—', relative, '', '')
+        iid = tree.insert('', 'end', values=values, tags=('stripe' if index % 2 else '',))
+        rows[path], status_of[iid], row_index[iid] = iid, 'waiting', index
+        row_search[iid] = ' '.join(values[1:]).casefold()
+        order.append(iid)
+        if is_visible(iid):
+            visible_indices.append(index)
+        else:
+            tree.detach(iid)
+        if time.perf_counter() >= deadline:
+            return
 
 
 def set_status(iid, status, result=None):
@@ -180,46 +210,49 @@ def set_status(iid, status, result=None):
                 tag = 'warning'
         if tag in ('warning', 'problem') and status != 'problem':
             values[0] += ' ⚠'
-    tree.item(iid, values=values, tags=(tag, stripe_of[iid]))
+        row_search[iid] = ' '.join(values[1:]).casefold()
+    index = row_index[iid]
+    tree.item(iid, values=values, tags=(tag, 'stripe' if index % 2 else ''))
     counts[status_of[iid]] -= 1
     counts[status] += 1
     status_of[iid] = status
-    if not filtering():
+    if not (filter_issues or filter_query):
         return
-    if is_visible(iid):
-        if iid not in shown:
-            if only_problems.get():
-                # Rows with issues are revealed in processing order.
-                tree.move(iid, '', 'end')
-                shown.add(iid)
-            else:
-                apply_filter()  # rare: the new name now matches the search text
-    elif iid in shown:
+    slot = bisect_left(visible_indices, index)
+    attached = slot < len(visible_indices) and visible_indices[slot] == index
+    visible = is_visible(iid)
+    if visible and not attached:
+        tree.move(iid, '', slot)
+        visible_indices.insert(slot, index)
+    elif attached and not visible:
         tree.detach(iid)
-        shown.discard(iid)
-
-
-def filtering():
-    return bool(only_problems.get() or search.get().strip())
+        visible_indices.pop(slot)
 
 
 def is_visible(iid):
-    if only_problems.get() and iid not in problem_rows and iid not in warning_rows:
+    if filter_issues and iid not in problem_rows and iid not in warning_rows:
         return False
-    query = search.get().strip().lower()
-    return not query or query in ' '.join(tree.item(iid, 'values')[1:]).lower()
+    return not filter_query or filter_query in row_search[iid]
+
+
+def schedule_filter(*_):
+    global filter_id
+    if filter_id is not None:
+        root.after_cancel(filter_id)
+    search_hint.place_forget() if search.get() else search_hint.place(x=34, rely=0.5, anchor='w')
+    filter_id = root.after(120, apply_filter)
 
 
 def apply_filter(*_):
     """「只顯示問題」 and the search box: re-attach the matching rows in processing order."""
-    shown.clear()
-    for iid in order:
-        if is_visible(iid):
-            tree.move(iid, '', 'end')
-            shown.add(iid)
-        else:
-            tree.detach(iid)
-    search_hint.place_forget() if search.get() else search_hint.place(x=34, rely=0.5, anchor='w')
+    global filter_id, filter_query, filter_issues
+    if filter_id is not None:
+        root.after_cancel(filter_id)
+        filter_id = None
+    filter_query = search.get().strip().casefold()
+    filter_issues = bool(only_problems.get())
+    visible_indices[:] = [index for index, iid in enumerate(order) if is_visible(iid)]
+    tree.set_children('', *(order[index] for index in visible_indices))
 
 
 def update_counts(done, total):
@@ -321,6 +354,8 @@ def wait_for_close():
         return
     if pump_id is not None:
         root.after_cancel(pump_id)
+    if filter_id is not None:
+        root.after_cancel(filter_id)
     root.destroy()
 
 
@@ -506,7 +541,7 @@ search_entry = ttk.Entry(search_frame, textvariable=search, width=10)
 search_entry.grid(row=0, column=1, sticky='ew', ipady=3, padx=(0, 4), pady=4)
 search_hint = ttk.Label(search_frame, text="搜尋作品編號或名稱…", style='Hint.TLabel')
 search_hint.bind('<Button-1>', lambda _e: search_entry.focus_set())
-search.trace_add('write', apply_filter)
+search.trace_add('write', schedule_filter)
 
 # 4: work list (grows with the window)
 LIST_ROW, LOG_ROW = 4, 6
@@ -562,7 +597,7 @@ template_label = ttk.Label(root, style='Footer.TLabel', width=1, text="命名模
     f"{kind.upper()}: {template.strip()}" for kind, template in config.templates.items()))
 template_label.grid(row=9, column=0, sticky='ew', padx=PAD + 4, pady=(4, PAD))
 
-apply_filter()  # shows the search placeholder
+search_hint.place(x=34, rely=0.5, anchor='w')
 
 
 # -- size: from the measured content (works at any Windows display scaling), centred ------------------------

@@ -52,18 +52,29 @@ class GuiTest(unittest.TestCase):
     def destroy_root(root):
         try:
             root.update_idletasks()
+            for callback in root.tk.splitlist(root.tk.call('after', 'info')):
+                root.after_cancel(callback)
             root.destroy()
         except tk.TclError:
             pass  # A close test may already have destroyed the window.
 
+    @staticmethod
+    def pump_once(gui):
+        gui['root'].after_cancel(gui['pump_id'])
+        gui['pump_ui']()
+
+    def drain_gui(self, gui):
+        while gui.get('pending_rows') is not None or not gui['ui_queue'].empty():
+            self.pump_once(gui)
+
     def test_queued_start_does_not_replace_stopping_banner(self):
         gui = self.load_gui()
         entry = str(self.directory / 'RJ111111.zip')
-        gui['on_progress']('begin', 0, 1, None, [entry])
+        gui['progress']('begin', 0, 1, None, [entry])
+        self.drain_gui(gui)
         gui['progress']('start', 0, 1, entry, 'RJ111111')
         gui['stop']()
-        gui['root'].after_cancel(gui['pump_id'])
-        gui['pump_ui']()
+        self.pump_once(gui)
         self.assertEqual(gui['banner_state'].cget('text'), '停止中')
 
     def test_close_signals_worker_and_waits_for_it(self):
@@ -114,7 +125,8 @@ class GuiTest(unittest.TestCase):
                 return core.WorkInfo(404, '')
 
         report = core.process(str(library), core.Options(), core.Config(), lambda _msg: None,
-                              fetcher=Missing(), delay=0, progress=gui['on_progress'])
+                              fetcher=Missing(), delay=0, progress=gui['progress'])
+        self.drain_gui(gui)
         self.assertEqual((report.repaired, len(report.problems)), (1, 1))
         row = gui['tree'].item(gui['rows'][str(original)], 'values')
         self.assertEqual(row[3], "RJ111111 'old'.zip")
@@ -129,6 +141,7 @@ class GuiTest(unittest.TestCase):
         left = self.directory / 'a' / 'same.zip'
         right = self.directory / 'b' / 'same.zip'
         gui['on_progress']('begin', 0, 2, str(self.directory), [str(left), str(right)])
+        self.drain_gui(gui)
         tree = gui['tree']
         self.assertEqual([tree.item(i, 'values')[2] for i in tree.get_children()], ['a/same.zip', 'b/same.zip'])
 
@@ -171,3 +184,58 @@ class GuiTest(unittest.TestCase):
         self.assertEqual(list(self.directory.glob('.gui-settings-*')), [])
         gui['save_settings']()
         self.assertEqual(json.loads(settings.read_text(encoding='utf-8'))['recursive'], 1)
+
+    def test_new_batch_deletes_old_detached_rows(self):
+        gui = self.load_gui()
+        names = ['item-a.zip', 'item-b.zip']
+        gui['on_progress']('begin', 0, 2, None, names)
+        self.drain_gui(gui)
+        old_iids = tuple(gui['order'])
+        gui['search'].set('absent')
+        gui['apply_filter']()
+        self.assertEqual(gui['tree'].get_children(), ())
+        gui['on_progress']('begin', 0, 1, None, ['new.zip'])
+        self.drain_gui(gui)
+        self.assertFalse(any(gui['tree'].exists(iid) for iid in old_iids))
+
+    def test_row_result_updates_filter_without_rescanning_other_rows(self):
+        gui = self.load_gui()
+        names = ['a.zip', 'b.zip', 'c.zip']
+        gui['on_progress']('begin', 0, 3, None, names)
+        self.drain_gui(gui)
+        gui['search'].set('needle')
+        gui['apply_filter']()
+        with patch.dict(gui, {'apply_filter': unittest.mock.Mock()}):
+            for index in (2, 0):
+                gui['on_progress']('result', index, 3, names[index], core.ItemResult('renamed', 'needle.zip'))
+            gui['apply_filter'].assert_not_called()
+        self.assertEqual(gui['tree'].get_children(), (gui['rows']['a.zip'], gui['rows']['c.zip']))
+
+    def test_initial_rows_are_inserted_in_slices_before_result_events(self):
+        gui = self.load_gui()
+        gui['PUMP_BATCH'] = 2
+        names = [f'item-{i}.zip' for i in range(20)]
+        gui['progress']('begin', 0, 20, None, names)
+        gui['progress']('result', 0, 20, names[0], core.ItemResult('renamed', 'new.zip'))
+        self.pump_once(gui)
+        self.assertGreater(len(gui['rows']), 0)
+        self.assertLess(len(gui['rows']), 20)
+        self.assertEqual(gui['counts']['renamed'], 0)
+        self.drain_gui(gui)
+        self.assertEqual((len(gui['rows']), gui['counts']['renamed']), (20, 1))
+
+    def test_search_input_is_coalesced_before_filtering(self):
+        gui = self.load_gui()
+        gui['on_progress']('begin', 0, 2, None, ['first.zip', 'second.zip'])
+        self.drain_gui(gui)
+        apply_filter = unittest.mock.Mock(wraps=gui['apply_filter'])
+        with patch.dict(gui, {'apply_filter': apply_filter}):
+            for query in ('s', 'se', 'second'):
+                gui['search'].set(query)
+            apply_filter.assert_not_called()
+            deadline = time.monotonic() + 2
+            while not apply_filter.called and time.monotonic() < deadline:
+                gui['root'].update()
+                time.sleep(0.01)
+            apply_filter.assert_called_once()
+        self.assertEqual(gui['tree'].get_children(), (gui['rows']['second.zip'],))
