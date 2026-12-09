@@ -13,6 +13,8 @@ import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass, field, replace
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlsplit
 
 # ---------------------------------------------------------------------------
@@ -313,6 +315,7 @@ PRODUCT_URL = 'https://www.dlsite.com/maniax/api/=/product.json'
 INFO_URL = 'https://www.dlsite.com/maniax/product/info/ajax'
 WORK_PAGE = 'https://www.dlsite.com/{site}/work/=/product_id/{code}.html'
 BLOCKED_STATUSES = (403, 429, 503, 529)
+RETRYABLE_STATUSES = (*BLOCKED_STATUSES, 500, 502, 504)
 GAME_TYPES = ["アクション", "クイズ", "アドベンチャー", "ロールプレイング", "テーブル", "デジタルノベル",
               "シミュレーション", "タイピング", "シューティング", "パズル", "その他ゲーム"]
 AGE_LABELS = {1: '全年齢', 2: 'R-15', 3: 'R18'}  # same text the work pages show
@@ -335,6 +338,34 @@ class BatchAborted(Exception):
     def __init__(self, message, fallback=False):
         super().__init__(message)
         self.fallback = fallback  # True: ASMR.ONE supplied the data, so no pause was needed
+
+
+class ProcessingStopped(Exception):
+    """The user stopped the batch before the current item could be applied."""
+
+
+def _check_stop(stop):
+    if stop is not None and stop.is_set():
+        raise ProcessingStopped
+
+
+def _wait(seconds, stop, sleep=time.sleep):
+    if stop is None:
+        sleep(seconds)
+    elif stop.wait(seconds):
+        raise ProcessingStopped
+
+
+def _retry_after_seconds(value):
+    try:
+        if value.isascii() and value.isdigit():
+            return int(value)
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0, when.timestamp() - time.time())
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _yymmdd(date):
@@ -491,11 +522,12 @@ def parse_work_page(content):
 
 
 class DlsiteClient:
-    """Talks to DLsite. One desktop browser identity per session; a fresh session after a block."""
+    """Talks to DLsite with bounded HTTP retries and a fresh session after a block."""
 
     def __init__(self, log=print, sleep=time.sleep, backoff=(5, 15, 45), block_limit=3, cooldown=300,
-                 timeout=(5, 20), session_factory=None):
+                 timeout=(5, 20), session_factory=None, stop=None):
         self.log, self.sleep = log, sleep
+        self.stop = stop
         self.backoff, self.block_limit, self.cooldown, self.timeout = backoff, block_limit, cooldown, timeout
         self._session_factory = session_factory or self._make_session
         self.blocked_streak = 0      # works in a row without full data (any source)
@@ -508,13 +540,7 @@ class DlsiteClient:
     # -- session -----------------------------------------------------------
     def _make_session(self):
         import requests
-        from requests.adapters import HTTPAdapter
-        from urllib3.util.retry import Retry
         session = requests.Session()
-        # Transient server errors only; blocking statuses are handled by _get() with longer waits.
-        retry = Retry(total=3, backoff_factor=1, status_forcelist=[500, 502, 504],
-                      respect_retry_after_header=True, raise_on_status=False)
-        session.mount('https://', HTTPAdapter(max_retries=retry))
         session.headers.update({
             'Accept': 'application/json, text/javascript, */*; q=0.01',
             'Accept-Language': 'ja,en;q=0.8',
@@ -525,22 +551,24 @@ class DlsiteClient:
 
     # -- requests ----------------------------------------------------------
     def _retry_after(self, response, attempt):
-        value = response.headers.get('Retry-After', '')
-        if value.isdigit():
-            return min(int(value), self.cooldown)
+        delay = _retry_after_seconds(response.headers.get('Retry-After', ''))
+        if delay is not None:
+            return min(delay, self.cooldown)
         return self.backoff[attempt] + random.uniform(0, self.backoff[attempt] / 3)
 
     def _get(self, url, params):
-        """GET with the blocked-status back-off. Returns the final response."""
+        """Retry configured HTTP statuses here. Transport errors reach fallback directly."""
         for attempt in range(len(self.backoff) + 1):
+            _check_stop(self.stop)
             response = self.session.get(url, params=params, timeout=self.timeout)
-            if response.status_code not in BLOCKED_STATUSES or attempt == len(self.backoff):
+            if response.status_code not in RETRYABLE_STATUSES or attempt == len(self.backoff):
                 return response
             wait = self._retry_after(response, attempt)
-            self.log(f"**DLsite 回應 HTTP {response.status_code}, {wait:.0f} 秒後以新連線重試 "
+            self.log(f"**DLsite 回應 HTTP {response.status_code}, {wait:.0f} 秒後重試 "
                      f"({attempt + 1}/{len(self.backoff)})")
-            self.sleep(wait)
-            self.session = self._session_factory()
+            _wait(wait, self.stop, self.sleep)
+            if response.status_code in BLOCKED_STATUSES:
+                self.session = self._session_factory()
         return response
 
     def fetch(self, code):
@@ -738,7 +766,7 @@ class DlsiteClient:
         if self.cooled_down:
             raise BatchAborted(f'DLsite still unavailable after a {self.cooldown}s cool-down ({errors[-1]})')
         self.log(f"**連續 {self.blocked_streak} 個作品無法從 DLsite 取得完整資料, 暫停 {self.cooldown} 秒...")
-        self.sleep(self.cooldown)
+        _wait(self.cooldown, self.stop, self.sleep)
         self.session = self._session_factory()
         self.cooled_down = True
         self.api_down, self.api_failures = False, 0  # give the product API another chance
@@ -809,9 +837,10 @@ class AsmrOneClient:
     """ASMR.ONE workInfo lookup over its mirrors. 404 = not on ASMR.ONE (authoritative)."""
 
     def __init__(self, log=print, sleep=time.sleep, timeout=(5, 20), fail_limit=3, session_factory=None,
-                 mirrors=ASMR_ONE_MIRRORS):
+                 mirrors=ASMR_ONE_MIRRORS, stop=None):
         self.log, self.sleep, self.timeout, self.fail_limit, self.mirrors = log, sleep, timeout, fail_limit, mirrors
         self.session = (session_factory or self._make_session)()
+        self.stop = stop
         self.failures = 0
         self.down = False
 
@@ -831,6 +860,7 @@ class AsmrOneClient:
         for base in self.mirrors:
             host = base.split('//')[1]
             for attempt in range(3):
+                _check_stop(self.stop)
                 try:
                     r = self.session.get(f'{base}/api/workInfo/{code}', timeout=self.timeout)
                 except OSError as err:
@@ -840,8 +870,8 @@ class AsmrOneClient:
                     self.failures = 0
                     return None
                 if r.status_code == 429 and attempt < 2:
-                    value = r.headers.get('Retry-After', '')
-                    self.sleep(min(int(value), 60) if value.isdigit() else 4 * 2 ** attempt)
+                    delay = _retry_after_seconds(r.headers.get('Retry-After', ''))
+                    _wait(min(delay, 60) if delay is not None else 4 * 2 ** attempt, self.stop, self.sleep)
                     continue
                 if r.status_code != 200:
                     errors.append(f'{host}: HTTP {r.status_code}')
@@ -1103,15 +1133,15 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
     progress: optional callback(event, index, total, path, detail) for a GUI:
         ('begin', 0, total, None, [paths])          before the first item
         ('start', i, total, path, code or '')       an item starts (i = 0-based)
-        ('result', i, total, path, (status, text))  status: renamed / repaired / unchanged / problem;
+        ('result', i, total, path, (status, text))  status: renamed / repaired / unchanged / problem / waiting;
                                                     text: the new name, or "category: reason" for a problem
-    stop: optional threading.Event; when set, the run ends after the current item.
+    stop: optional threading.Event; interrupts waiting and stops before the next filesystem operation.
     """
     report = Report()
     if fetcher is None:
-        fetcher = DlsiteClient(log=log)
+        fetcher = DlsiteClient(log=log, stop=stop)
         if asmr is None and config.asmr_one_fallback:
-            asmr = AsmrOneClient(log=log)
+            asmr = AsmrOneClient(log=log, stop=stop)
     if not config.asmr_one_fallback:
         asmr = None
     if delay is None:
@@ -1138,7 +1168,14 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
         result = ('unchanged', name)
         try:
             result = _process_item(src, directory, name, codes, code, options, config, log, fetcher, cache,
-                                   report, delay, asmr, preview_paths)
+                                   report, delay, asmr, preview_paths, stop)
+        except ProcessingStopped:
+            del report.problems[problems_before:]
+            report.stopped = index
+            log(f"**已停止: 已處理 {index} / {total}")
+            if progress:
+                progress('result', index, total, src, ('waiting', ''))
+            break
         except OSError as err:
             if err.errno == errno.ENAMETOOLONG:
                 detail = 'name too long for this file system'
@@ -1162,7 +1199,7 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
 
 
 def _process_item(src, directory, name, codes, code, options, config, log, fetcher, cache, report, delay, asmr,
-                  preview_paths):
+                  preview_paths, stop):
     """Rename or repair one item. Returns (status, new name); problems go to the report."""
     cover_url = ''
     if code is None:
@@ -1171,10 +1208,11 @@ def _process_item(src, directory, name, codes, code, options, config, log, fetch
         if len(codes) > 1:
             log(f"**名稱中有多個作品編號, 使用 {code}: {name}")
         new_name, kind, cover_url = _new_name_for(src, name, code, options, config, log, fetcher, cache,
-                                                 report, delay, asmr)
+                                                 report, delay, asmr, stop)
+    _check_stop(stop)
     if new_name == name:
         report.unchanged += 1
-        if cover_url:
+        if cover_url and (stop is None or not stop.is_set()):
             _save_cover(src, cover_url, code, fetcher, report, log)
         return 'unchanged', name
     dst = os.path.join(directory, new_name)
@@ -1205,7 +1243,7 @@ def _process_item(src, directory, name, codes, code, options, config, log, fetch
         report.repaired += 1
         return 'repaired', new_name
     report.renamed += 1
-    if cover_url:
+    if cover_url and (stop is None or not stop.is_set()):
         _save_cover(dst, cover_url, code, fetcher, report, log)
     return 'renamed', new_name
 
@@ -1222,11 +1260,12 @@ def _save_cover(directory, url, code, fetcher, report, log):
         report.warnings.append(Problem(code, 'cover download failed', str(err), path))
 
 
-def _new_name_for(src, name, code, options, config, log, fetcher, cache, report, delay, asmr=None):
+def _new_name_for(src, name, code, options, config, log, fetcher, cache, report, delay, asmr, stop):
     """Return the candidate name, operation kind and any cover URL to download after applying it."""
     log('Processing: ' + code)
 
     asked_dlsite = False
+    _check_stop(stop)
     if code not in cache:
         asked_dlsite = not cache.get('__aborted__')
         if cache.get('__aborted__'):
@@ -1246,7 +1285,8 @@ def _new_name_for(src, name, code, options, config, log, fetcher, cache, report,
                     log(f"**DLsite 持續無法使用, 停止查詢其餘作品: {abort}")
                 cache['__aborted__'] = str(abort)
             if delay:
-                time.sleep(delay + random.uniform(0, delay / 2))  # be polite to the server
+                _wait(delay + random.uniform(0, delay / 2), stop)
+    _check_stop(stop)
     template = config.template_for(code)
     store_path = os.path.join(src, 'cover.jpg')
     want_cover = (options.download_cover and not options.dry_run and os.path.isdir(src)

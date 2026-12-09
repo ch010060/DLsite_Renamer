@@ -5,9 +5,11 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import unicodedata
 import unittest
 from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -442,6 +444,24 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual((report.renamed, report.stopped), (1, 1))
         self.assertEqual(fetcher.calls, ['RJ111111'])           # nothing after the stop
         self.assertIn('RJ222222.zip', self.tree())
+
+    def test_stop_interrupts_http_wait_without_mutating_current_item(self):
+        self.touch('RJ123456.zip')
+        stop = threading.Event()
+        session = FakeSession({'product': [FakeResponse(429, headers={'Retry-After': '30'})]})
+
+        def interrupt(_):
+            stop.set()
+            return True
+
+        with patch.object(core.DlsiteClient, '_make_session', return_value=session), patch.object(
+                stop, 'wait', side_effect=interrupt) as wait:
+            report = core.process(self.root, core.Options(), core.Config(asmr_one_fallback=False),
+                                  self.log.append, stop=stop)
+        wait.assert_called_once_with(30)
+        self.assertEqual(session.calls, ['product'])
+        self.assertEqual((report.stopped, report.renamed, report.problems), (0, 0, []))
+        self.assertEqual(self.tree(), ['RJ123456.zip'])
         self.assertTrue(any('已停止' in line for line in self.log))
 
     def test_hidden_files_skipped(self):
@@ -547,6 +567,38 @@ class ClientMixin:
 
 
 class ClientTest(ClientMixin, unittest.TestCase):
+    def test_retry_after_is_handled_once_per_http_attempt(self):
+        class RateLimited(BaseHTTPRequestHandler):
+            calls = 0
+
+            def do_GET(self):
+                type(self).calls += 1
+                self.send_response(429)
+                self.send_header('Retry-After', '1')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), RateLimited) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            waits = []
+
+            def session_factory():
+                session = core.DlsiteClient._make_session(None)
+                session.mount('http://', session.get_adapter('https://www.dlsite.com'))
+                return session
+
+            client = core.DlsiteClient(log=lambda _: None, sleep=waits.append, session_factory=session_factory)
+            try:
+                response = client._get(f'http://127.0.0.1:{server.server_port}/', None)
+            finally:
+                server.shutdown()
+                worker.join()
+        self.assertEqual((response.status_code, RateLimited.calls, waits), (429, 4, [1, 1, 1]))
+
     def test_cover_download_preserves_existing_partial_and_final_files(self):
         with tempfile.TemporaryDirectory() as root:
             cover = Path(root, 'cover.jpg')
@@ -649,11 +701,11 @@ class ClientTest(ClientMixin, unittest.TestCase):
         c = self.client(product=[FakeResponse(403)] * 3, info=[FakeResponse(403)] * 3)
         self.assertEqual(c.fetch('RJ123456').status, 403)
 
-    def test_server_error_falls_back_without_backoff(self):
-        c = self.client(product=[FakeResponse(500)], info=[FakeResponse(200, [])])  # basic info: unknown code
+    def test_transient_server_error_falls_back_after_bounded_retries(self):
+        c = self.client(product=[FakeResponse(500)] * 3, info=[FakeResponse(200, [])])
         info = c.fetch('RJ123456')
         self.assertEqual((info.status, info.error), (404, ''))
-        self.assertEqual(self.sleeps, [])
+        self.assertEqual(len(self.sleeps), 2)
 
     def test_circuit_breaker(self):
         blocked = [FakeResponse(403)] * 3
@@ -861,9 +913,9 @@ class ApiFailureTest(ClientMixin, unittest.TestCase):
 
     def test_partial_result_survives_batch_abort_and_is_cached(self):
         codes = ('RJ111111', 'RJ222222', 'RJ333333')
-        c = self.client(product=[FakeResponse(500)] * 3,
+        c = self.client(product=[FakeResponse(501)] * 3,
                         info=[FakeResponse(200, {code: {'work_name': 'Basic'}}) for code in codes],
-                        page=[FakeResponse(500)] * 3)
+                        page=[FakeResponse(501)] * 3)
         with tempfile.TemporaryDirectory() as root:
             for name in (*(f'{code}.zip' for code in codes), 'RJ333333.7z', 'RJ444444.zip'):
                 Path(root, name).touch()

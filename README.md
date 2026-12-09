@@ -108,7 +108,8 @@ After：(ゲーム)(全年齢)[150417][VJ009178][Falcom] 英雄伝説 零の軌�
    GUI (dark theme): choose the folder (or type the path), then press「▶ 開始」. The status banner shows the state
    (READY / 執行中 / 完成 / 已停止), the current item and the counts. The work list shows every item with its status
    (等待 / 處理中 / 已重命名 / 修復 / 未變更 / ✖ 未重命名 with the reason); the search box filters it by work code or
-   name, and「只顯示問題」shows only the works that were not renamed.「■ 停止」ends the run after the current item.
+   name, and「只顯示問題」shows only the works that were not renamed.
+   「■ 停止」interrupts retry and cooldown waits. A request already in progress can take until its timeout to return.
    Tick「顯示日誌」to see the full log (the label shows the error count). The progress bar shows `12 / 40 (30%)`.
    「去除【】」and「下載封面」are on by default; the last folder and options are remembered (`.gui_settings.json`).
    The window sizes itself to its content, so it also fits at high Windows display scaling.
