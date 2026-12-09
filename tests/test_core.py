@@ -641,6 +641,9 @@ class WebPageTest(unittest.TestCase):
     def test_is_work_page(self):
         self.assertTrue(core.is_work_page('https://www.dlsite.com/maniax/work/=/product_id/RJ01386956.html', 'RJ01386956'))
         self.assertTrue(core.is_work_page(PAGES['RJ01700000']['url'], 'RJ01700000'))  # translation -> parent page
+        own = 'https://www.dlsite.com/maniax/work/=/product_id/RJ01386956.html/'
+        self.assertTrue(core.is_work_page(own, 'RJ01386956'))
+        self.assertFalse(core.is_work_page(own + '?translation=RJ017000000', 'RJ01700000'))
         for url in ('https://www.comipo.app/product/BJ200000', 'https://www.dlsite.com/home/',
                     'https://www.dlsite.com/maniax/work/=/product_id/RJ01386957.html', ''):
             self.assertFalse(core.is_work_page(url, 'RJ01386956'), url)

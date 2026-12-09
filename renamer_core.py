@@ -377,7 +377,7 @@ class SourceError(Exception):
 
 
 DEFAULT_SITE = {'RJ': 'maniax', 'RE': 'maniax', 'BJ': 'books', 'VJ': 'pro'}  # when basic info is unavailable
-_WORK_PAGE_PATH = re.compile(r'/[\w-]+/(?:work|announce)/=/product_id/(\w+)\.html')
+_WORK_PAGE_PATH = re.compile(r'/[\w-]+/(?:work|announce)/=/product_id/(\w+)\.html/?')
 
 
 def _valid_product(w):
