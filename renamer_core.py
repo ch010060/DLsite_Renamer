@@ -995,6 +995,7 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
     if delay is None:
         delay = config.request_delay
     cache = {}
+    preview_paths = {} if options.dry_run else None
     log("選擇路徑: " + root + ("   [預覽模式]" if options.dry_run else "") + "\n")
     items = list_items(root, options.recursive)
     total = len(items)
@@ -1015,7 +1016,7 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
         result = ('unchanged', name)
         try:
             result = _process_item(src, directory, name, codes, code, options, config, log, fetcher, cache,
-                                   report, delay, asmr)
+                                   report, delay, asmr, preview_paths)
         except OSError as err:
             if err.errno == errno.ENAMETOOLONG:
                 detail = 'name too long for this file system'
@@ -1038,7 +1039,8 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
     return report
 
 
-def _process_item(src, directory, name, codes, code, options, config, log, fetcher, cache, report, delay, asmr):
+def _process_item(src, directory, name, codes, code, options, config, log, fetcher, cache, report, delay, asmr,
+                  preview_paths):
     """Rename or repair one item. Returns (status, new name); problems go to the report."""
     if code is None:
         new_name, kind = repair_name(name), 'repair'
@@ -1050,7 +1052,12 @@ def _process_item(src, directory, name, codes, code, options, config, log, fetch
         report.unchanged += 1
         return 'unchanged', name
     dst = os.path.join(directory, new_name)
-    if conflicts(src, dst):
+    src_key, dst_key = os.path.normcase(src), os.path.normcase(dst)
+    if preview_paths is not None and dst_key in preview_paths:
+        occupied = preview_paths[dst_key] and src_key != dst_key
+    else:
+        occupied = conflicts(src, dst)
+    if occupied:
         log(f"**目標已存在, 跳過: {new_name}")
         report.add(code, 'conflict', f'another item is already named "{new_name}"', src)
         return 'unchanged', name
@@ -1059,8 +1066,12 @@ def _process_item(src, directory, name, codes, code, options, config, log, fetch
         log(f"  標題已縮短以符合 {config.max_name_bytes} bytes 限制")
         report.shortened += 1
     log(f"  {'[預覽] ' if options.dry_run else ''}{label}: {name}\n    -> {new_name}")
-    if not options.dry_run:
+    if preview_paths is None:
         os.rename(src, dst)
+    else:
+        # shortcut: virtual aliases follow os.path.normcase, extend if supporting custom share collation.
+        preview_paths[src_key] = False
+        preview_paths[dst_key] = True
     if kind == 'repair':
         report.repaired += 1
         return 'repaired', new_name
