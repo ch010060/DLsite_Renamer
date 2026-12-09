@@ -660,6 +660,21 @@ class ApiFailureTest(ClientMixin, unittest.TestCase):
         info = c.fetch(code)
         self.assertEqual(info.fields['title'], PRODUCT[code]['work_name'])
 
+    def test_translation_without_basic_info_does_not_use_parent_metadata(self):
+        code = 'RJ01700000'
+        c = self.client(product=[FakeResponse(404)], info=[FakeResponse(500)],
+                        page=[page_response(code)])
+        info = c.fetch(code)
+        self.assertTrue(info.fields['translation'])
+        self.assertEqual(core.missing_fields('workno title circle', info.fields), ['title', 'circle'])
+
+        asmr = core.AsmrOneClient(session_factory=lambda: AsmrSession({
+            'api.asmr-200.com': [FakeResponse(200, dict(ASMR['RJ105661'], source_id=code))]
+        }))
+        merged = core.with_asmr_one(code, info, 'workno title circle', asmr, {}, lambda _: None)
+        self.assertEqual(merged.fields['title'], ASMR['RJ105661']['title'])
+        self.assertEqual(core.missing_fields('workno title circle', merged.fields), ['circle'])
+
     def test_translation_circle_unknown(self):
         code = 'RJ01552342'  # 【繁体中文版】; product API maker みんなで翻訳, page shows the original circle えもこ本舗
         info_json = info_response(code, PRODUCT[code])
