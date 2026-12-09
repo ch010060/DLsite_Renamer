@@ -464,6 +464,22 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(self.tree(), ['RJ123456.zip'])
         self.assertTrue(any('已停止' in line for line in self.log))
 
+    def test_stop_during_recursive_scan_reports_no_processed_items(self):
+        stop = threading.Event()
+        self.touch('first.txt')
+        self.touch('second.txt')
+
+        def walk(*args, **kwargs):
+            yield self.root, [], ['first.txt']
+            stop.set()
+            yield self.root, [], ['second.txt']
+            self.fail('recursive scan did not stop')
+
+        with patch.object(core.os, 'walk', side_effect=walk):
+            report = core.process(self.root, core.Options(recursive=True), self.config, self.log.append,
+                                  FakeFetcher({}), stop=stop, delay=0)
+        self.assertEqual((report.stopped, report.renamed, report.repaired), (0, 0, 0))
+
     def test_hidden_files_skipped(self):
         self.touch('._RJ123456“x”.zip')
         fetcher = FakeFetcher({'RJ123456': FIELDS})
