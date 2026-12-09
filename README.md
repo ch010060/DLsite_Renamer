@@ -123,8 +123,8 @@ After：(ゲーム)(全年齢)[150417][VJ009178][Falcom] 英雄伝説 零の軌�
    circle are listed, not renamed. After 3 product-data failures in a row the rest of the run uses the fallback
    directly. After 3 works in a row without full data from any source it pauses 5 minutes; if still failing,
    it stops asking DLsite and lists the remaining works.
-10. Second fallback — ASMR.ONE (RJ/VJ voice works, `asmr_one_fallback`): used whenever DLsite cannot give the
-    full work info for any reason (not found, no longer sold, only basic info, outage). DLsite data always wins;
+10. Second fallback — ASMR.ONE (RJ/VJ voice works, `asmr_one_fallback`): used when DLsite cannot provide
+    metadata needed by the naming template or a requested cover. DLsite data always wins;
     ASMR.ONE fills the gaps (circle, CV, type, date, age, cover). If DLsite has no title at all, the ASMR.ONE title
     is used and may be a Chinese translation (a warning is logged). It is also asked for the CV when DLsite lists
     none, and for the cover when DLsite has none. Translations keep the circle unknown; there is no author.
