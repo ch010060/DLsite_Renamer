@@ -344,6 +344,18 @@ class ProcessingStopped(Exception):
     """The user stopped the batch before the current item could be applied."""
 
 
+@dataclass(frozen=True)
+class Activity:
+    kind: str
+    source: str = ''
+    seconds: float = 0
+
+
+def _emit_activity(callback, kind, source='', seconds=0):
+    if callback is not None:
+        callback(Activity(kind, source, seconds))
+
+
 def _check_stop(stop):
     if stop is not None and stop.is_set():
         raise ProcessingStopped
@@ -525,9 +537,10 @@ class DlsiteClient:
     """Talks to DLsite with bounded HTTP retries and a fresh session after a block."""
 
     def __init__(self, log=print, sleep=time.sleep, backoff=(5, 15, 45), block_limit=3, cooldown=300,
-                 timeout=(5, 20), session_factory=None, stop=None, clock=time.monotonic):
+                 timeout=(5, 20), session_factory=None, stop=None, clock=time.monotonic, activity=None):
         self.log, self.sleep = log, sleep
         self.stop = stop
+        self.activity = activity
         self.backoff, self.block_limit, self.cooldown, self.timeout = backoff, block_limit, cooldown, timeout
         self._session_factory = session_factory or self._make_session
         self.blocked_streak = 0      # works in a row without full data (any source)
@@ -564,6 +577,7 @@ class DlsiteClient:
         retries = len(self.backoff) if retry else 0
         for attempt in range(retries + 1):
             _check_stop(self.stop)
+            _emit_activity(self.activity, 'lookup' if retry else 'probe', 'DLsite')
             response = self.session.get(url, params=params, timeout=self.timeout)
             if response.status_code in (429, 503):
                 delay = _retry_after_seconds(response.headers.get('Retry-After', ''))
@@ -574,6 +588,7 @@ class DlsiteClient:
             wait = self._retry_after(response, attempt)
             self.log(f"**DLsite 回應 HTTP {response.status_code}, {wait:.0f} 秒後重試 "
                      f"({attempt + 1}/{len(self.backoff)})")
+            _emit_activity(self.activity, 'retry', 'DLsite', wait)
             _wait(wait, self.stop, self.sleep)
             if response.status_code in BLOCKED_STATUSES:
                 self.session = self._session_factory()
@@ -613,11 +628,13 @@ class DlsiteClient:
             result = None
         if result is None:
             self.failback_at = max(self.clock() + self.cooldown, self.retry_after_until)
+            _emit_activity(self.activity, 'paused', 'DLsite')
             return None
         self.failback_at = None
         self.api_down, self.api_failures = False, 0
         self._service_ok()
         self.log("**DLsite 試查成功，恢復查詢")
+        _emit_activity(self.activity, 'restored', 'DLsite')
         return result
 
     # -- sources -------------------------------------------------------------
@@ -787,6 +804,7 @@ class DlsiteClient:
             return
         if self.rescued or self.cooled_down:
             self.failback_at = max(self.clock() + self.cooldown, self.retry_after_until)
+            _emit_activity(self.activity, 'paused', 'DLsite')
         if self.rescued:
             # DLsite keeps failing but ASMR.ONE is supplying the data: stop asking DLsite now, without the
             # cool-down pause (it would only delay the run). Works ASMR.ONE does not have (e.g. BJ) are listed.
@@ -795,6 +813,7 @@ class DlsiteClient:
         if self.cooled_down:
             raise BatchAborted(f'DLsite still unavailable after a {self.cooldown}s cool-down ({errors[-1]})')
         self.log(f"**連續 {self.blocked_streak} 個作品無法從 DLsite 取得完整資料, 暫停 {self.cooldown} 秒...")
+        _emit_activity(self.activity, 'cooldown', 'DLsite', self.cooldown)
         _wait(self.cooldown, self.stop, self.sleep)
         self.session = self._session_factory()
         self.cooled_down = True
@@ -866,10 +885,11 @@ class AsmrOneClient:
     """ASMR.ONE workInfo lookup over its mirrors. 404 = not on ASMR.ONE (authoritative)."""
 
     def __init__(self, log=print, sleep=time.sleep, timeout=(5, 20), fail_limit=3, session_factory=None,
-                 mirrors=ASMR_ONE_MIRRORS, stop=None):
+                 mirrors=ASMR_ONE_MIRRORS, stop=None, activity=None):
         self.log, self.sleep, self.timeout, self.fail_limit, self.mirrors = log, sleep, timeout, fail_limit, mirrors
         self.session = (session_factory or self._make_session)()
         self.stop = stop
+        self.activity = activity
         self.failures = 0
         self.down = False
 
@@ -890,6 +910,7 @@ class AsmrOneClient:
             host = base.split('//')[1]
             for attempt in range(3):
                 _check_stop(self.stop)
+                _emit_activity(self.activity, 'fallback', 'ASMR.ONE')
                 try:
                     r = self.session.get(f'{base}/api/workInfo/{code}', timeout=self.timeout)
                 except OSError as err:
@@ -900,7 +921,9 @@ class AsmrOneClient:
                     return None
                 if r.status_code == 429 and attempt < 2:
                     delay = _retry_after_seconds(r.headers.get('Retry-After', ''))
-                    _wait(min(delay, 60) if delay is not None else 4 * 2 ** attempt, self.stop, self.sleep)
+                    wait = min(delay, 60) if delay is not None else 4 * 2 ** attempt
+                    _emit_activity(self.activity, 'retry', 'ASMR.ONE', wait)
+                    _wait(wait, self.stop, self.sleep)
                     continue
                 if r.status_code != 200:
                     errors.append(f'{host}: HTTP {r.status_code}')
@@ -1165,7 +1188,7 @@ def list_items(root, recursive, stop=None):
     return items
 
 
-def process(root, options, config, log, fetcher=None, delay=None, asmr=None, progress=None, stop=None):
+def process(root, options, config, log, fetcher=None, delay=None, asmr=None, progress=None, stop=None, activity=None):
     """Rename DLsite works and repair every other visited name. Returns a Report.
 
     asmr: ASMR.ONE client for the second fallback; created automatically (if enabled in the config)
@@ -1175,12 +1198,13 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
         ('start', i, total, path, code or '')       an item starts (i = 0-based)
         ('result', i, total, path, ItemResult)     filesystem result, lookup problem and cover warning
     stop: optional threading.Event; interrupts waiting and stops before the next filesystem operation.
+    activity: optional callback for scan and HTTP Activity events from the default clients.
     """
     report = Report()
     if fetcher is None:
-        fetcher = DlsiteClient(log=log, stop=stop)
+        fetcher = DlsiteClient(log=log, stop=stop, activity=activity)
         if asmr is None and config.asmr_one_fallback:
-            asmr = AsmrOneClient(log=log, stop=stop)
+            asmr = AsmrOneClient(log=log, stop=stop, activity=activity)
     if not config.asmr_one_fallback:
         asmr = None
     if delay is None:
@@ -1188,6 +1212,7 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
     cache = {}
     preview_paths = {} if options.dry_run else None
     log("選擇路徑: " + root + ("   [預覽模式]" if options.dry_run else "") + "\n")
+    _emit_activity(activity, 'scanning')
     try:
         items = list_items(root, options.recursive, stop)
     except ProcessingStopped:

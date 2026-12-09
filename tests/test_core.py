@@ -585,6 +585,17 @@ class ClientMixin:
 
 
 class ClientTest(ClientMixin, unittest.TestCase):
+    def test_reports_retry_activity_from_http_policy(self):
+        events = []
+        responses = {'product': [FakeResponse(429, headers={'Retry-After': '7'}),
+                                  FakeResponse(200, [PRODUCT['RJ01386956']])]}
+        client = core.DlsiteClient(log=lambda _: None, sleep=lambda _: None,
+                                   session_factory=lambda: FakeSession(responses), activity=events.append)
+        self.assertEqual(client.fetch('RJ01386956').status, 200)
+        self.assertEqual(events, [core.Activity('lookup', 'DLsite'),
+                                  core.Activity('retry', 'DLsite', 7),
+                                  core.Activity('lookup', 'DLsite')])
+
     def test_retry_after_is_handled_once_per_http_attempt(self):
         class RateLimited(BaseHTTPRequestHandler):
             calls = 0

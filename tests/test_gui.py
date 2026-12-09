@@ -239,3 +239,19 @@ class GuiTest(unittest.TestCase):
                 time.sleep(0.01)
             apply_filter.assert_called_once()
         self.assertEqual(gui['tree'].get_children(), (gui['rows']['second.zip'],))
+
+    def test_typed_activity_updates_banner_without_hiding_stop(self):
+        gui = self.load_gui()
+        for activity, label in (
+            (core.Activity('scanning'), '掃描中'),
+            (core.Activity('retry', 'DLsite', 30), '退避中'),
+            (core.Activity('fallback', 'ASMR.ONE'), '備援中'),
+            (core.Activity('restored', 'DLsite'), '已恢復'),
+        ):
+            gui['activity'](activity)
+            self.pump_once(gui)
+            self.assertEqual(gui['banner_state'].cget('text'), label)
+        gui['stop']()
+        gui['activity'](core.Activity('lookup', 'DLsite'))
+        self.pump_once(gui)
+        self.assertEqual(gui['banner_state'].cget('text'), '停止中')
