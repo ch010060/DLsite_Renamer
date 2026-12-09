@@ -379,7 +379,7 @@ class SourceError(Exception):
 
 
 DEFAULT_SITE = {'RJ': 'maniax', 'RE': 'maniax', 'BJ': 'books', 'VJ': 'pro'}  # when basic info is unavailable
-_WORK_PAGE_PATH = re.compile(r'/[\w-]+/(?:work|announce)/=/product_id/(\w+)\.html')
+_WORK_PAGE_PATH = re.compile(r'/[\w-]+/(?:work|announce)/=/product_id/(\w+)\.html/?')
 
 
 def _valid_product(w):
@@ -983,11 +983,14 @@ def iter_entries(root, recursive):
 
 
 def conflicts(src, dst):
-    """True if dst is a different, existing file (NFC/NFD- and case-only renames on macOS are fine)."""
+    """True if dst is an existing entry distinct from the source name."""
     if not os.path.lexists(dst):
         return False
     try:
-        return not os.path.samefile(src, dst)
+        if not os.path.samefile(src, dst):
+            return True
+        # A separate directory entry can point to the same inode through a hard link.
+        return os.path.basename(dst) in os.listdir(os.path.dirname(dst) or '.')
     except OSError:
         return True
 
