@@ -746,20 +746,30 @@ class DlsiteClient:
 
     def download_cover(self, img_url, store_path):
         """Download to a temporary file first, so a failed download never leaves a broken cover.jpg."""
-        part = store_path + '.part'
+        part = None
         try:
-            r = self.session.get(img_url, timeout=self.timeout, stream=True)
-            if r.status_code != 200:
-                raise OSError(f'HTTP {r.status_code} {img_url}')
-            if not r.headers.get('Content-Type', 'image/').startswith('image/'):
-                raise OSError(f'not an image: {r.headers.get("Content-Type")} {img_url}')
-            with open(part, 'wb') as f:
-                for chunk in r.iter_content(65536):
-                    f.write(chunk)
-            os.replace(part, store_path)
+            with self.session.get(img_url, timeout=self.timeout, stream=True) as r:
+                if r.status_code != 200:
+                    raise OSError(f'HTTP {r.status_code} {img_url}')
+                if not r.headers.get('Content-Type', 'image/').startswith('image/'):
+                    raise OSError(f'not an image: {r.headers.get("Content-Type")} {img_url}')
+                with tempfile.NamedTemporaryFile(dir=os.path.dirname(store_path) or '.',
+                                                 prefix='.dlsite-cover-', suffix='.part', delete=False) as f:
+                    part = f.name
+                    for chunk in r.iter_content(65536):
+                        f.write(chunk)
+            try:
+                _rename_exclusive(part, store_path)
+                part = None
+            except FileExistsError:
+                if not os.path.isfile(store_path):
+                    raise
         finally:
-            if os.path.exists(part):
-                os.remove(part)
+            if part is not None:
+                try:
+                    os.remove(part)
+                except FileNotFoundError:
+                    pass
 
 
 # ---------------------------------------------------------------------------
@@ -959,6 +969,7 @@ class Report:
     shortened: int = 0
     stopped: int = None   # number of items processed when the run was stopped, None = ran to the end
     problems: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
 
     def add(self, code, category, detail, path):
         self.problems.append(Problem(code or '-', category, detail, path))
@@ -975,6 +986,11 @@ class Report:
             for p in sorted(self.problems, key=lambda p: CATEGORIES.index(p.category)):
                 lines.append(f"  {p.code:<11} {p.category}: {p.detail}")
                 lines.append(f"  {'':<11} {p.path}")
+        if self.warnings:
+            lines.append(f"\n警告 ({len(self.warnings)}):")
+            for warning in self.warnings:
+                lines.append(f"  {warning.code}: {warning.category}: {warning.detail}")
+                lines.append(f"  {warning.path}")
         return lines
 
 
@@ -1156,14 +1172,18 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
 def _process_item(src, directory, name, codes, code, options, config, log, fetcher, cache, report, delay, asmr,
                   preview_paths):
     """Rename or repair one item. Returns (status, new name); problems go to the report."""
+    cover_url = ''
     if code is None:
         new_name, kind = repair_name(name), 'repair'
     else:
         if len(codes) > 1:
             log(f"**名稱中有多個作品編號, 使用 {code}: {name}")
-        new_name, kind = _new_name_for(src, name, code, options, config, log, fetcher, cache, report, delay, asmr)
+        new_name, kind, cover_url = _new_name_for(src, name, code, options, config, log, fetcher, cache,
+                                                 report, delay, asmr)
     if new_name == name:
         report.unchanged += 1
+        if cover_url:
+            _save_cover(src, cover_url, code, fetcher, report, log)
         return 'unchanged', name
     dst = os.path.join(directory, new_name)
     src_key, dst_key = os.path.normcase(src), os.path.normcase(dst)
@@ -1193,11 +1213,25 @@ def _process_item(src, directory, name, codes, code, options, config, log, fetch
         report.repaired += 1
         return 'repaired', new_name
     report.renamed += 1
+    if cover_url:
+        _save_cover(dst, cover_url, code, fetcher, report, log)
     return 'renamed', new_name
 
 
+def _save_cover(directory, url, code, fetcher, report, log):
+    path = os.path.join(directory, 'cover.jpg')
+    if os.path.isfile(path):
+        return
+    try:
+        log("  下載封面...")
+        fetcher.download_cover(url, path)
+    except OSError as err:
+        log(f"**下載封面失敗: {err}")
+        report.warnings.append(Problem(code, 'cover download failed', str(err), path))
+
+
 def _new_name_for(src, name, code, options, config, log, fetcher, cache, report, delay, asmr=None):
-    """Return (new_name, kind); kind is 'rename' / 'rename_shortened' (from the template) or 'repair'."""
+    """Return the candidate name, operation kind and any cover URL to download after applying it."""
     log('Processing: ' + code)
 
     asked_dlsite = False
@@ -1247,22 +1281,11 @@ def _new_name_for(src, name, code, options, config, log, fetcher, cache, report,
         else:
             log(f"**爬取DLsite過程中出現錯誤!\n  網頁 URL: {info.url}\n  HTTP 狀態碼: {info.status}")
             report.add(code, 'http error', f'HTTP {info.status} {info.url}', src)
-        return repair_name(name), 'repair'
+        return repair_name(name), 'repair', ''
 
     fields = dict(info.fields)
     if options.delete_brackets and fields.get('title'):
         fields['title'] = re.sub(r'【.*?】', '', fields['title'])
-
-    is_dir = os.path.isdir(src)
-    if options.download_cover and is_dir and fields.get('img_url') and not options.dry_run:
-        if os.path.isfile(store_path):
-            log("**封面已存在，跳過下載!")
-        else:
-            log("  下載封面...")
-            try:
-                fetcher.download_cover(fields['img_url'], store_path)
-            except OSError as err:
-                log(f"**下載封面過程中出現錯誤! {err}")
 
     missing = missing_fields(template, fields)
     if missing:
@@ -1271,7 +1294,7 @@ def _new_name_for(src, name, code, options, config, log, fetcher, cache, report,
         if info.partial:
             detail += f' ({info.partial})'
         report.add(code, 'missing fields', detail, src)
-        return repair_name(name), 'repair'
+        return repair_name(name), 'repair', ''
 
     ext = os.path.splitext(name)[1] if os.path.isfile(src) else ''
     try:
@@ -1279,5 +1302,5 @@ def _new_name_for(src, name, code, options, config, log, fetcher, cache, report,
     except NameTooLong as err:
         log(f"**名稱過長, 即使縮短標題仍超過 {config.max_name_bytes} bytes, 不重命名")
         report.add(code, 'name too long', f'too long even after shortening the title: {err}', src)
-        return repair_name(name), 'repair'
-    return new_name, ('rename_shortened' if shortened else 'rename')
+        return repair_name(name), 'repair', ''
+    return new_name, ('rename_shortened' if shortened else 'rename'), (fields.get('img_url') if want_cover else '')

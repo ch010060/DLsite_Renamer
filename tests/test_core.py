@@ -456,6 +456,26 @@ class ProcessTest(unittest.TestCase):
         self.run_process(fetcher, download_cover=True)
         self.assertIn('RJ123456 W (CV. 三橋渡,他)/cover.jpg', self.tree())
 
+    def test_conflict_does_not_download_a_cover(self):
+        Path(self.root, 'RJ123456').mkdir()
+        Path(self.root, 'RJ123456 W (CV. 三橋渡,他)').mkdir()
+        Path(self.root, 'RJ123456 W (CV. 三橋渡,他)', 'cover.jpg').write_bytes(b'existing')
+        fetcher = FakeFetcher({'RJ123456': dict(FIELDS, title='W', img_url='http://x')})
+        report = self.run_process(fetcher, download_cover=True)
+        self.assertEqual(fetcher.covers, [])
+        self.assertIn('conflict', [problem.category for problem in report.problems])
+
+    def test_cover_failure_does_not_hide_successful_rename(self):
+        Path(self.root, 'RJ123456').mkdir()
+        fetcher = FakeFetcher({'RJ123456': dict(FIELDS, title='W', img_url='http://x')})
+        with patch.object(fetcher, 'download_cover', side_effect=OSError('connection lost')):
+            report = self.run_process(fetcher, download_cover=True)
+        renamed = 'RJ123456 W (CV. 三橋渡,他)'
+        self.assertEqual(self.tree(), [renamed])
+        self.assertEqual((report.renamed, report.problems), (1, []))
+        self.assertIn('connection lost', '\n'.join(report.summary_lines()))
+        self.assertEqual(report.warnings[0].path, str(Path(self.root, renamed, 'cover.jpg')))
+
     def test_aborted_batch_lists_remaining_works(self):
         for n in ('RJ111111.zip', 'RJ222222.zip', 'RJ333333.zip', 'note “x”.txt'):
             self.touch(n)
@@ -490,6 +510,12 @@ class FakeResponse:
     def iter_content(self, size):
         yield self._body
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
 
 class FakeSession:
     """Returns queued responses per URL kind ('product', 'info', 'image')."""
@@ -520,6 +546,21 @@ class ClientMixin:
 
 
 class ClientTest(ClientMixin, unittest.TestCase):
+    def test_cover_download_preserves_existing_partial_and_final_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            cover = Path(root, 'cover.jpg')
+            old_partial = Path(root, 'cover.jpg.part')
+            old_partial.write_bytes(b'legacy part')
+            client = self.client(image=[FakeResponse(404), FakeResponse(200)])
+            with self.assertRaises(OSError):
+                client.download_cover('http://fixture.invalid/image', str(cover))
+            self.assertEqual(old_partial.read_bytes(), b'legacy part')
+            cover.write_bytes(b'already published')
+            client.download_cover('http://fixture.invalid/image', str(cover))
+            self.assertEqual(cover.read_bytes(), b'already published')
+            self.assertEqual(old_partial.read_bytes(), b'legacy part')
+            self.assertEqual(set(Path(root).iterdir()), {cover, old_partial})
+
     def test_sessions_use_requests_default_user_agent(self):
         import requests
 

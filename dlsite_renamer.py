@@ -277,6 +277,8 @@ def work(path, options):
             call_in_ui(finish, "提示", '已停止', f"處理了 {report.stopped} 個項目", C['warn'])
         elif report.problems:
             call_in_ui(finish, "提示", '完成', f"{len(report.problems)} 個項目未重命名, 請查看列表", C['problem'])
+        elif report.warnings:
+            call_in_ui(finish, "提示", '完成', f"{len(report.warnings)} 個封面下載失敗，請查看日誌", C['warn'])
         else:
             call_in_ui(finish, "提示", '完成', "全部處理完成", C['ok'])
     except Exception as err:  # never leave the window stuck in the running state
