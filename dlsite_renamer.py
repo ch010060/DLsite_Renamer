@@ -40,6 +40,9 @@ OPTION_DEFAULTS = {'deltext': 1, 'dlcover': 1, 'recursive': 0, 'dryrun': 0}
 # and the main thread (pump_ui) applies them.
 ui_queue = queue.Queue()
 stop_event = threading.Event()
+worker = None
+closing = False
+pump_id = None
 rows = {}         # path -> tree item id
 order = []        # tree item ids in processing order
 status_of = {}    # tree item id -> status
@@ -66,6 +69,7 @@ def call_in_ui(func, *args):
 
 
 def pump_ui():
+    global pump_id
     try:
         for _ in range(PUMP_BATCH):
             item = ui_queue.get_nowait()
@@ -76,9 +80,9 @@ def pump_ui():
             else:
                 item[1](*item[2])
     except queue.Empty:
-        root.after(50, pump_ui)
+        pump_id = root.after(50, pump_ui)
         return
-    root.after(1, pump_ui)  # more waiting: continue right after Tk handles input and redraws
+    pump_id = root.after(1, pump_ui)  # more waiting: continue right after Tk handles input and redraws
 
 
 def append_log(message):
@@ -134,7 +138,8 @@ def on_progress(event, index, total, path, detail):
         set_status(iid, 'running')
         if iid in shown:
             tree.see(iid)
-        set_banner('執行中', f"{os.path.basename(path)} ― {'DLsite 查詢' if detail else '修復檔名'}", C['running'])
+        if not stop_event.is_set():
+            set_banner('執行中', f"{os.path.basename(path)} ― {'DLsite 查詢' if detail else '修復檔名'}", C['running'])
     elif event == 'result':
         status, result_text = detail
         set_status(rows[path], status, result_text)
@@ -247,7 +252,9 @@ def set_running(running):
 
 
 def start():
-    global preview
+    global preview, worker
+    if worker is not None or closing:
+        return
     path = folder.get().strip()
     if not os.path.isdir(path):
         messagebox.showinfo(title="錯誤", message="請選擇有效的資料夾!")
@@ -259,13 +266,33 @@ def start():
     stop_event.clear()
     set_running(True)
     set_banner('執行中', "準備中…", C['running'])
-    threading.Thread(target=work, args=(path, options), daemon=True).start()
+    worker = threading.Thread(target=work, args=(path, options))
+    worker.start()
 
 
 def stop():
     stop_event.set()
     stop_btn.config(state=tk.DISABLED)
-    set_banner('停止中', "正在停止查詢…", C['warn'])
+    set_banner('停止中', "等待目前作業安全停止…", C['warn'])
+
+
+def close_window():
+    global closing
+    if closing:
+        return
+    closing = True
+    if worker is not None:
+        stop()
+    wait_for_close()
+
+
+def wait_for_close():
+    if worker is not None and worker.is_alive():
+        root.after(25, wait_for_close)
+        return
+    if pump_id is not None:
+        root.after_cancel(pump_id)
+    root.destroy()
 
 
 def work(path, options):
@@ -287,6 +314,13 @@ def work(path, options):
 
 
 def finish(title, state, message, color):
+    global worker
+    if closing:
+        return
+    if worker is not None and worker.is_alive():
+        root.after(25, finish, title, state, message, color)
+        return
+    worker = None
     set_running(False)
     set_banner(state, message, color)
     messagebox.showinfo(title=title, message=f"{state}: {message}")
@@ -527,5 +561,6 @@ def dark_title_bar():
 
 fit_window()
 dark_title_bar()
+root.protocol('WM_DELETE_WINDOW', close_window)
 pump_ui()
 root.mainloop()

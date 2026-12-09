@@ -1058,7 +1058,7 @@ def is_skipped(name):
     return name.startswith('.') or name in SYSTEM_DIRS
 
 
-def iter_entries(root, recursive):
+def iter_entries(root, recursive, stop=None):
     """(directory, name) pairs. Bottom-up, so a folder is handled after everything inside it.
 
     Hidden and system folders are pruned: nothing inside them is visited (os.walk can only prune
@@ -1067,6 +1067,7 @@ def iter_entries(root, recursive):
     if recursive:
         walked = []
         for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            _check_stop(stop)
             dirnames[:] = sorted(d for d in dirnames if not is_skipped(d))
             walked.append((dirpath, sorted(filenames), list(dirnames)))
         for dirpath, filenames, dirnames in reversed(walked):
@@ -1143,10 +1144,12 @@ def _rename_entry(src, dst):
             pass  # Keep a staged entry available for recovery if rollback failed.
 
 
-def list_items(root, recursive):
+def list_items(root, recursive, stop=None):
     """Paths the run will visit, in processing order (hidden/system entries and broken symlinks left out)."""
     items = []
-    for directory, name in iter_entries(root, recursive):
+    _check_stop(stop)
+    for directory, name in iter_entries(root, recursive, stop):
+        _check_stop(stop)
         path = os.path.join(directory, name)
         if is_skipped(name) or (os.path.islink(path) and not os.path.exists(path)):
             continue
@@ -1178,7 +1181,12 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
     cache = {}
     preview_paths = {} if options.dry_run else None
     log("選擇路徑: " + root + ("   [預覽模式]" if options.dry_run else "") + "\n")
-    items = list_items(root, options.recursive)
+    try:
+        items = list_items(root, options.recursive, stop)
+    except ProcessingStopped:
+        items = []
+        report.stopped = 0
+        log("**已停止掃描，尚未處理任何項目")
     total = len(items)
     if progress:
         progress('begin', 0, total, None, items)
