@@ -1012,6 +1012,14 @@ class Problem:
     path: str
 
 
+@dataclass(frozen=True)
+class ItemResult:
+    status: str
+    name: str
+    problem: Problem = None
+    warning: Problem = None
+
+
 @dataclass
 class Report:
     renamed: int = 0
@@ -1163,10 +1171,9 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
     asmr: ASMR.ONE client for the second fallback; created automatically (if enabled in the config)
     only when fetcher is also created here, so tests with a fake fetcher never reach the network.
     progress: optional callback(event, index, total, path, detail) for a GUI:
-        ('begin', 0, total, None, [paths])          before the first item
+        ('begin', 0, total, root, [paths])          before the first item
         ('start', i, total, path, code or '')       an item starts (i = 0-based)
-        ('result', i, total, path, (status, text))  status: renamed / repaired / unchanged / problem / waiting;
-                                                    text: the new name, or "category: reason" for a problem
+        ('result', i, total, path, ItemResult)     filesystem result, lookup problem and cover warning
     stop: optional threading.Event; interrupts waiting and stops before the next filesystem operation.
     """
     report = Report()
@@ -1189,7 +1196,7 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
         log("**已停止掃描，尚未處理任何項目")
     total = len(items)
     if progress:
-        progress('begin', 0, total, None, items)
+        progress('begin', 0, total, root, items)
 
     for index, src in enumerate(items):
         if stop is not None and stop.is_set():
@@ -1202,7 +1209,8 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
         if progress:
             progress('start', index, total, src, code or '')
         problems_before = len(report.problems)
-        result = ('unchanged', name)
+        warnings_before = len(report.warnings)
+        result = ('problem', name)
         try:
             result = _process_item(src, directory, name, codes, code, options, config, log, fetcher, cache,
                                    report, delay, asmr, preview_paths, stop)
@@ -1211,7 +1219,7 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
             report.stopped = index
             log(f"**已停止: 已處理 {index} / {total}")
             if progress:
-                progress('result', index, total, src, ('waiting', ''))
+                progress('result', index, total, src, ItemResult('waiting', name))
             break
         except OSError as err:
             if err.errno == errno.ENAMETOOLONG:
@@ -1223,11 +1231,10 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
         except Exception as err:  # one bad item must never stop the run
             log(f"**處理時出現錯誤: {err!r}")
             report.add(code, 'error', repr(err), src)
-        if len(report.problems) > problems_before:  # this work was not renamed (its name may still be repaired)
-            last = report.problems[-1]
-            result = ('problem', f'{last.category}: {last.detail}')
         if progress:
-            progress('result', index, total, src, result)
+            problem = report.problems[-1] if len(report.problems) > problems_before else None
+            warning = report.warnings[-1] if len(report.warnings) > warnings_before else None
+            progress('result', index, total, src, ItemResult(*result, problem, warning))
 
     for line in report.summary_lines(options.dry_run):
         log(line)
@@ -1266,7 +1273,7 @@ def _process_item(src, directory, name, codes, code, options, config, log, fetch
     if occupied:
         log(f"**目標已存在, 跳過: {new_name}")
         report.add(code, 'conflict', f'another item is already named "{new_name}"', src)
-        return 'unchanged', name
+        return 'problem', name
     label = "修復檔名" if kind == 'repair' else "重命名"
     if kind == 'rename_shortened':
         log(f"  標題已縮短以符合 {config.max_name_bytes} bytes 限制")
