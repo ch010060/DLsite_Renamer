@@ -870,6 +870,24 @@ class AsmrOneTest(unittest.TestCase):
         self.assertEqual((info.fields['circle'], info.fields['cv']), ('BrownDust2', ['安済知佳']))
         self.assertEqual(info.fields['work_age'], '全年齢')
 
+    def test_basic_title_does_not_trigger_unneeded_lookup(self):
+        basic = core.WorkInfo(200, 'u', {'title': 'Basic', 'cv': None}, partial='basic info')
+        self.assertIs(self.merged('RJ01551365', basic, template='workno title'), basic)
+        self.assertEqual(self.session.calls, [])
+        info = self.merged('RJ01551365', basic, template='workno title', want_cover=True)
+        self.assertTrue(info.fields['img_url'])
+        self.assertFalse(info.asmr_rescued)
+        self.assertEqual(len(self.session.calls), 1)
+
+    def test_disabled_fallback_does_not_query_injected_client(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, 'RJ01551365.zip').touch()
+            asmr = self.client({'api.asmr-200.com': [asmr_ok('RJ01551365')]})
+            report = core.process(root, core.Options(), core.Config(asmr_one_fallback=False),
+                                  self.logs.append, FakeFetcher({}), delay=0, asmr=asmr)
+        self.assertEqual(self.session.calls, [])
+        self.assertEqual(report.renamed, 0)
+
     def test_translation_circle_stays_unknown(self):
         info = self.merged('RJ01004652', core.WorkInfo(404, ''))
         self.assertIsNone(info.fields['circle'])
@@ -882,6 +900,16 @@ class AsmrOneTest(unittest.TestCase):
         self.assertEqual(info.fields['cv'], ['蒼紗', 'さくら真咲'])
         self.assertEqual({k: v for k, v in info.fields.items() if k != 'cv'}, {k: v for k, v in dl.items() if k != 'cv'})
         self.assertEqual(info.partial, '')
+
+    def test_page_voice_work_without_cv_gets_cv_only(self):
+        code = 'RJ01671271'
+        page = dict(core.fields_from_product(PRODUCT[code]), cv=[])
+        partial = core.WorkInfo(200, 'u', page, partial='data from the web page')
+        plan = {'api.asmr-200.com': [FakeResponse(200, dict(ASMR['RJ105661'], source_id=code))]}
+        info = self.merged(code, partial, plan=plan)
+        self.assertEqual(info.fields, dict(page, cv=['蒼紗', 'さくら真咲']))
+        self.assertFalse(info.asmr_rescued)
+        self.assertEqual(info.partial, partial.partial)
 
     def test_non_voice_work_not_asked(self):  # games, manga, CG are never on ASMR.ONE
         dl = core.fields_from_product(PRODUCT['RJ01386956'])  # シミュレーション -> ゲーム, no CV, has cover

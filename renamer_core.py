@@ -9,7 +9,7 @@ import random
 import re
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import parse_qs, urlsplit
 
 # ---------------------------------------------------------------------------
@@ -307,6 +307,7 @@ class WorkInfo:
     error: str = ''       # network error message when status == 0
     partial: str = ''      # why only basic info is available ('' = full data)
     abort: 'BatchAborted' = None  # usable data with a stop decision for subsequent lookups
+    asmr_rescued: bool = False   # ASMR.ONE made a previously unusable result usable for the template
 
 
 class BatchAborted(Exception):
@@ -841,17 +842,20 @@ class AsmrOneClient:
 def with_asmr_one(code, info, template, asmr, cache, log, want_cover=False):
     """Second fallback (Phase 7): fill what DLsite could not give from ASMR.ONE.
 
-    - DLsite gave no full data (any reason) -> merge: DLsite fields first, ASMR.ONE fills the gaps (cover included).
-    - DLsite gave full data for a voice/music work but no CV (template uses cv) and/or no cover (want_cover)
-      -> only those from ASMR.ONE (other work types are not on ASMR.ONE, so they are not asked).
+    - DLsite data cannot satisfy the template -> preserve DLsite fields and fill from ASMR.ONE where possible.
+    - For voice/music works, fill CV or cover if the template or cover option needs it.
     """
     if asmr is None or code[:2] not in ASMR_ONE_PREFIXES:
         return info
     full = info.status == 200 and not info.partial
-    voice = full and info.fields.get('type') in ASMR_ONE_TYPES
-    need_cv = voice and not info.fields.get('cv') and 'cv' in KEYWORDS.findall(template)
-    need_cover = voice and want_cover and not info.fields.get('img_url')
-    if full and not (need_cv or need_cover):
+    base = info.fields if info.status == 200 and info.fields else {}
+    voice = base.get('type') in ASMR_ONE_TYPES
+    need_cv = voice and not base.get('cv') and 'cv' in KEYWORDS.findall(template)
+    need_cover = (not full or voice) and want_cover and not base.get('img_url')
+    missing = set(missing_fields(template, base))
+    fillable = missing - ({'author', 'circle'} if base.get('translation') else {'author'})
+    needs_metadata = not full and (info.status != 200 or bool(fillable))
+    if not (needs_metadata or need_cv or need_cover):
         return info
     key = 'asmr.one:' + code
     if key not in cache:
@@ -868,17 +872,16 @@ def with_asmr_one(code, info, template, asmr, cache, log, want_cover=False):
                 return WorkInfo(info.status, info.url, info.fields, info.error, f'{info.partial}; {note}')
             return WorkInfo(info.status, info.url, info.fields, f'{info.error}; {note}' if info.error else info.error)
         return info
-    if full:
-        fields = dict(info.fields)
+    if not needs_metadata:
+        fields = dict(base)
         if need_cv and found['cv']:
             fields['cv'] = found['cv']
             log("  CV 來自 ASMR.ONE (DLsite 沒有 CV 資料)")
         if need_cover and found['img_url']:
             fields['img_url'] = found['img_url']
             log("  封面來自 ASMR.ONE (DLsite 沒有封面)")
-        return info if fields == info.fields else WorkInfo(200, info.url, fields)
+        return info if fields == base else replace(info, fields=fields)
 
-    base = info.fields if info.status == 200 and info.fields else {}
     fields = {k: base.get(k) or found.get(k) for k in ('circle', 'type', 'work_age', 'release_date', 'img_url')}
     fields['title'] = base.get('title') or found['title']
     if not base.get('title'):
@@ -891,7 +894,8 @@ def with_asmr_one(code, info, template, asmr, cache, log, want_cover=False):
     dlsite = info.partial or info.error or ('not found' if info.status == 404 else f'HTTP {info.status}')
     log("  資料來源: ASMR.ONE (DLsite: " + dlsite + ")")
     url = info.url or WORK_PAGE.format(site='maniax', code=code)
-    return WorkInfo(200, url, fields, partial=f'data from ASMR.ONE; DLsite: {dlsite}')
+    rescued = not missing_fields(template, fields)
+    return WorkInfo(200, url, fields, partial=f'data from ASMR.ONE; DLsite: {dlsite}', asmr_rescued=rescued)
 
 
 # ---------------------------------------------------------------------------
@@ -1018,6 +1022,8 @@ def process(root, options, config, log, fetcher=None, delay=None, asmr=None, pro
         fetcher = DlsiteClient(log=log)
         if asmr is None and config.asmr_one_fallback:
             asmr = AsmrOneClient(log=log)
+    if not config.asmr_one_fallback:
+        asmr = None
     if delay is None:
         delay = config.request_delay
     cache = {}
@@ -1131,9 +1137,11 @@ def _new_name_for(src, name, code, options, config, log, fetcher, cache, report,
             if delay:
                 time.sleep(delay + random.uniform(0, delay / 2))  # be polite to the server
     template = config.template_for(code)
-    want_cover = options.download_cover and not options.dry_run and os.path.isdir(src)
+    store_path = os.path.join(src, 'cover.jpg')
+    want_cover = (options.download_cover and not options.dry_run and os.path.isdir(src)
+                  and not os.path.isfile(store_path))
     info = with_asmr_one(code, cache[code], template, asmr, cache, log, want_cover)
-    if asked_dlsite and info.partial.startswith('data from ASMR.ONE') and hasattr(fetcher, 'fallback_ok'):
+    if asked_dlsite and info.asmr_rescued and hasattr(fetcher, 'fallback_ok'):
         fetcher.fallback_ok()  # lets the DLsite breaker skip its pause
 
     if info.status != 200:
@@ -1162,7 +1170,6 @@ def _new_name_for(src, name, code, options, config, log, fetcher, cache, report,
 
     is_dir = os.path.isdir(src)
     if options.download_cover and is_dir and fields.get('img_url') and not options.dry_run:
-        store_path = os.path.join(src, 'cover.jpg')
         if os.path.isfile(store_path):
             log("**封面已存在，跳過下載!")
         else:
