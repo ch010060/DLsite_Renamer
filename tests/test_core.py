@@ -477,6 +477,14 @@ class ClientMixin:
 
 
 class ClientTest(ClientMixin, unittest.TestCase):
+    def test_sessions_use_requests_default_user_agent(self):
+        import requests
+
+        with core.DlsiteClient().session as dlsite, core.AsmrOneClient().session as asmr:
+            for session in (dlsite, asmr):
+                self.assertEqual(session.headers['User-Agent'], requests.utils.default_user_agent())
+            self.assertEqual(dlsite.cookies['locale'], 'ja_JP')
+
     def test_fields_from_real_product_json(self):
         f = core.fields_from_product(PRODUCT['RJ01671271'])
         self.assertEqual((f['circle'], f['cv'], f['type'], f['work_age'], f['release_date'], f['site_id']),
