@@ -336,7 +336,7 @@ class BatchAborted(Exception):
 
 
 def _yymmdd(date):
-    m = re.match(r'(\d{4})-(\d{2})-(\d{2})', date or '')
+    m = re.match(r'(\d{4})-(\d{2})-(\d{2})', '' if date is None else date)
     return m.group(1)[2:] + m.group(2) + m.group(3) if m else None
 
 
@@ -399,8 +399,23 @@ DEFAULT_SITE = {'RJ': 'maniax', 'RE': 'maniax', 'BJ': 'books', 'VJ': 'pro'}  # w
 _WORK_PAGE_PATH = re.compile(r'/[\w-]+/(?:work|announce)/=/product_id/(\w+)\.html/?')
 
 
-def _valid_product(w):
-    return isinstance(w, dict) and 'work_name' in w and 'maker_name' in w
+def _source_fields(parser, data):
+    """Validate fields shared by the naming and cover pipelines."""
+    try:
+        fields = parser(data)
+        for key in (*SCRAPED_KEYWORDS, 'site_id', 'img_url'):
+            value = fields.get(key)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(key)
+        for key in ('cv', 'author'):
+            value = fields.get(key)
+            if value is not None and not all(isinstance(name, str) for name in value):
+                raise TypeError(key)
+        if not fields.get('title', '').strip():
+            raise ValueError('missing work title')
+    except (TypeError, ValueError, AttributeError) as err:
+        raise SourceError(-2, f'unusable metadata: {err}') from err
+    return fields
 
 
 def _work_page_code(url, code):
@@ -535,19 +550,19 @@ class DlsiteClient:
             api_error = SourceError(-2, 'skipped (product API failed earlier in this run)')
         else:
             try:
-                data = self._product(code)
+                fields = self._product(code)
             except SourceError as err:
                 api_error = err
                 self._api_failed(err)
             else:
                 self.api_failures = 0
-                if data:
+                if fields:
                     self._service_ok()
-                    fields = fields_from_product(data[0])
-                    return WorkInfo(200, WORK_PAGE.format(site=fields['site_id'], code=code), fields)
+                    site = fields['site_id'] or DEFAULT_SITE[code[:2]]
+                    return WorkInfo(200, WORK_PAGE.format(site=site, code=code), fields)
                 # Empty: no full data. Some listings (per-chapter comics 【話販売】, unreleased works) only have
                 # basic info; unknown codes have nothing.
-                return self._basic_only(code)
+                return self._fallback(code, None)
         return self._fallback(code, api_error)
 
     # -- sources -------------------------------------------------------------
@@ -573,24 +588,29 @@ class DlsiteClient:
             raise SourceError(-2, 'response is not JSON (maintenance page or API changed)')
 
     def _product(self, code):
-        """product.json entries (a list; empty when DLsite has no full data). Raises SourceError."""
+        """Validated product.json metadata, or None when the API returns an empty list."""
         r = self._request(PRODUCT_URL, {'workno': code})
         self._check(r)
         data = self._json(r)
-        if not isinstance(data, list) or (data and not _valid_product(data[0])):
+        if not isinstance(data, list):
             raise SourceError(-2, 'unexpected product data format (API changed?)')
-        return data
+        if not data:
+            return None
+        matches = [row for row in data if isinstance(row, dict) and row.get('workno') == code]
+        if len(matches) != 1:
+            raise SourceError(-2, 'product data does not uniquely identify the requested work')
+        return _source_fields(fields_from_product, matches[0])
 
     def _basic(self, code):
         """Basic-info fields, or None when DLsite does not know the code. Raises SourceError."""
         r = self._request(INFO_URL, {'product_id': code, 'cdn_cache_min': 1})
         self._check(r)
         data = self._json(r)
-        if not data:
+        if data == {} or data == []:
             return None
         if not isinstance(data, dict) or not isinstance(data.get(code), dict):
             raise SourceError(-2, 'unexpected basic info format')
-        return fields_from_info(data[code])
+        return _source_fields(fields_from_info, data[code])
 
     def _page(self, code, site):
         """Fields parsed from the work's own web page, or None if it has none. Raises SourceError."""
@@ -605,26 +625,20 @@ class DlsiteClient:
         if page_code != code:
             return {'translation': True}
         try:
-            return parse_work_page(r.content)
+            from lxml.etree import LxmlError
         except ImportError:
             raise SourceError(-2, 'lxml is not installed (pip install -r requirements.txt)')
+        try:
+            return _source_fields(parse_work_page, r.content)
+        except LxmlError as err:
+            raise SourceError(-2, f'unusable work page: {err}') from err
 
     # -- combining sources -----------------------------------------------------
-    def _basic_only(self, code):
-        try:
-            info = self._basic(code)
-        except SourceError as err:
-            return self._failed(code, [f'product data: none; basic info: {err.reason}'], [err])
-        self._service_ok()
-        if info is None:
-            return WorkInfo(404, WORK_PAGE.format(site='maniax', code=code))
-        return WorkInfo(200, WORK_PAGE.format(site=info['site_id'], code=code), info,
-                        partial='DLsite has only basic info for this work')
-
     def _fallback(self, code, api_error):
-        if not self.api_down:
+        if api_error and not self.api_down:
             self.log(f"**作品資料 API 失敗 ({api_error.reason}), 改用基本資料 + 網頁")
-        errors, failures = [f'product API: {api_error.reason}'], [api_error]
+        errors = [f'product API: {api_error.reason}' if api_error else 'product data: none']
+        failures = [api_error] if api_error else []
         info = None
         try:
             info = self._basic(code)
@@ -635,6 +649,10 @@ class DlsiteClient:
             errors.append(f'basic info: {err.reason}')
             failures.append(err)
         site = (info or {}).get('site_id') or DEFAULT_SITE[code[:2]]
+        if info and api_error is None:
+            self._service_ok()
+            return WorkInfo(200, WORK_PAGE.format(site=site, code=code), info,
+                            partial='DLsite has only basic info for this work')
         page = None
         try:
             page = self._page(code, site)
@@ -832,10 +850,15 @@ class AsmrOneClient:
                 if not isinstance(w, dict) or not w.get('title'):
                     errors.append(f'{host}: unexpected format')
                     break
-                self.failures = 0
                 if str(w.get('source_id') or code).upper() != code:
                     return None  # resolved to a different work: not this one
-                return fields_from_asmr_one(w)
+                try:
+                    fields = _source_fields(fields_from_asmr_one, w)
+                except SourceError as err:
+                    errors.append(f'{host}: {err.reason}')
+                    break
+                self.failures = 0
+                return fields
         self.failures += 1
         if self.failures >= self.fail_limit and not self.down:
             self.down = True
