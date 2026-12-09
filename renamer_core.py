@@ -774,30 +774,22 @@ class DlsiteClient:
 
     def download_cover(self, img_url, store_path):
         """Download to a temporary file first, so a failed download never leaves a broken cover.jpg."""
-        part = None
-        try:
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(store_path) or '.', prefix='.dlsite-cover-') as staging:
+            part = os.path.join(staging, 'cover.part')
             with self.session.get(img_url, timeout=self.timeout, stream=True) as r:
                 if r.status_code != 200:
                     raise OSError(f'HTTP {r.status_code} {img_url}')
                 if not r.headers.get('Content-Type', 'image/').startswith('image/'):
                     raise OSError(f'not an image: {r.headers.get("Content-Type")} {img_url}')
-                with tempfile.NamedTemporaryFile(dir=os.path.dirname(store_path) or '.',
-                                                 prefix='.dlsite-cover-', suffix='.part', delete=False) as f:
-                    part = f.name
+                # The private directory protects the download while open() applies the normal file mode.
+                with open(part, 'xb') as f:
                     for chunk in r.iter_content(65536):
                         f.write(chunk)
             try:
                 _rename_exclusive(part, store_path)
-                part = None
             except FileExistsError:
                 if not os.path.isfile(store_path):
                     raise
-        finally:
-            if part is not None:
-                try:
-                    os.remove(part)
-                except FileNotFoundError:
-                    pass
 
 
 # ---------------------------------------------------------------------------

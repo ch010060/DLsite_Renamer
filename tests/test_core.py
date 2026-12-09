@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -612,6 +613,15 @@ class ClientTest(ClientMixin, unittest.TestCase):
             self.assertEqual(cover.read_bytes(), b'already published')
             self.assertEqual(old_partial.read_bytes(), b'legacy part')
             self.assertEqual(set(Path(root).iterdir()), {cover, old_partial})
+
+    def test_cover_is_published_with_normal_file_permissions(self):
+        with tempfile.TemporaryDirectory() as root:
+            ordinary = Path(root, 'ordinary.jpg')
+            ordinary.write_bytes(b'fixture')
+            cover = Path(root, 'cover.jpg')
+            client = self.client(image=[FakeResponse(200)])
+            client.download_cover('http://fixture.invalid/image', str(cover))
+            self.assertEqual(stat.S_IMODE(cover.stat().st_mode), stat.S_IMODE(ordinary.stat().st_mode))
 
     def test_sessions_use_requests_default_user_agent(self):
         import requests
