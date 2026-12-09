@@ -359,7 +359,7 @@ def _wait(seconds, stop, sleep=time.sleep):
 def _retry_after_seconds(value):
     try:
         if value.isascii() and value.isdigit():
-            return int(value)
+            return float(value)
         when = parsedate_to_datetime(value)
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
@@ -525,7 +525,7 @@ class DlsiteClient:
     """Talks to DLsite with bounded HTTP retries and a fresh session after a block."""
 
     def __init__(self, log=print, sleep=time.sleep, backoff=(5, 15, 45), block_limit=3, cooldown=300,
-                 timeout=(5, 20), session_factory=None, stop=None):
+                 timeout=(5, 20), session_factory=None, stop=None, clock=time.monotonic):
         self.log, self.sleep = log, sleep
         self.stop = stop
         self.backoff, self.block_limit, self.cooldown, self.timeout = backoff, block_limit, cooldown, timeout
@@ -535,6 +535,9 @@ class DlsiteClient:
         self.api_failures = 0        # product API failures in a row
         self.api_down = False        # skip the product API for the rest of the run
         self.rescued = 0             # works in the current failure streak that ASMR.ONE supplied
+        self.clock = clock
+        self.failback_at = None
+        self.retry_after_until = 0
         self.session = self._session_factory()
 
     # -- session -----------------------------------------------------------
@@ -556,12 +559,17 @@ class DlsiteClient:
             return min(delay, self.cooldown)
         return self.backoff[attempt] + random.uniform(0, self.backoff[attempt] / 3)
 
-    def _get(self, url, params):
+    def _get(self, url, params, retry=True):
         """Retry configured HTTP statuses here. Transport errors reach fallback directly."""
-        for attempt in range(len(self.backoff) + 1):
+        retries = len(self.backoff) if retry else 0
+        for attempt in range(retries + 1):
             _check_stop(self.stop)
             response = self.session.get(url, params=params, timeout=self.timeout)
-            if response.status_code not in RETRYABLE_STATUSES or attempt == len(self.backoff):
+            if response.status_code in (429, 503):
+                delay = _retry_after_seconds(response.headers.get('Retry-After', ''))
+                if delay is not None:
+                    self.retry_after_until = max(self.retry_after_until, self.clock() + delay)
+            if response.status_code not in RETRYABLE_STATUSES or attempt == retries:
                 return response
             wait = self._retry_after(response, attempt)
             self.log(f"**DLsite 回應 HTTP {response.status_code}, {wait:.0f} 秒後重試 "
@@ -580,26 +588,43 @@ class DlsiteClient:
             api_error = SourceError(-2, 'skipped (product API failed earlier in this run)')
         else:
             try:
-                fields = self._product(code)
+                product = self._product(code)
             except SourceError as err:
                 api_error = err
                 self._api_failed(err)
             else:
                 self.api_failures = 0
-                if fields:
+                if product:
                     self._service_ok()
-                    site = fields['site_id'] or DEFAULT_SITE[code[:2]]
-                    return WorkInfo(200, WORK_PAGE.format(site=site, code=code), fields)
+                    return product
                 # Empty: no full data. Some listings (per-chapter comics 【話販売】, unreleased works) only have
                 # basic info; unknown codes have nothing.
                 return self._fallback(code, None)
         return self._fallback(code, api_error)
 
+    def try_failback(self, code):
+        """After a batch stop, probe the product endpoint once when the cooldown has elapsed."""
+        if self.failback_at is None or self.clock() < self.failback_at:
+            return None
+        try:
+            result = self._product(code, retry=False)
+        except SourceError as err:
+            self.log(f"**DLsite 試查失敗: {err.reason}")
+            result = None
+        if result is None:
+            self.failback_at = max(self.clock() + self.cooldown, self.retry_after_until)
+            return None
+        self.failback_at = None
+        self.api_down, self.api_failures = False, 0
+        self._service_ok()
+        self.log("**DLsite 試查成功，恢復查詢")
+        return result
+
     # -- sources -------------------------------------------------------------
-    def _request(self, url, params):
+    def _request(self, url, params, retry=True):
         """GET (with the blocked back-off); network errors become SourceError."""
         try:
-            return self._get(url, params)
+            return self._get(url, params, retry)
         except OSError as err:  # requests' network errors are OSError subclasses
             raise SourceError(0, f'network error: {err}')
 
@@ -617,9 +642,9 @@ class DlsiteClient:
         except ValueError:
             raise SourceError(-2, 'response is not JSON (maintenance page or API changed)')
 
-    def _product(self, code):
+    def _product(self, code, retry=True):
         """Validated product.json metadata, or None when the API returns an empty list."""
-        r = self._request(PRODUCT_URL, {'workno': code})
+        r = self._request(PRODUCT_URL, {'workno': code}, retry)
         self._check(r)
         data = self._json(r)
         if not isinstance(data, list):
@@ -629,7 +654,9 @@ class DlsiteClient:
         matches = [row for row in data if isinstance(row, dict) and row.get('workno') == code]
         if len(matches) != 1:
             raise SourceError(-2, 'product data does not uniquely identify the requested work')
-        return _source_fields(fields_from_product, matches[0])
+        fields = _source_fields(fields_from_product, matches[0])
+        site = fields['site_id'] or DEFAULT_SITE[code[:2]]
+        return WorkInfo(200, WORK_PAGE.format(site=site, code=code), fields)
 
     def _basic(self, code):
         """Basic-info fields, or None when DLsite does not know the code. Raises SourceError."""
@@ -758,6 +785,8 @@ class DlsiteClient:
         self.blocked_streak += 1
         if self.blocked_streak < self.block_limit:
             return
+        if self.rescued or self.cooled_down:
+            self.failback_at = max(self.clock() + self.cooldown, self.retry_after_until)
         if self.rescued:
             # DLsite keeps failing but ASMR.ONE is supplying the data: stop asking DLsite now, without the
             # cool-down pause (it would only delay the run). Works ASMR.ONE does not have (e.g. BJ) are listed.
@@ -1266,32 +1295,42 @@ def _new_name_for(src, name, code, options, config, log, fetcher, cache, report,
 
     asked_dlsite = False
     _check_stop(stop)
-    if code not in cache:
-        asked_dlsite = not cache.get('__aborted__')
-        if cache.get('__aborted__'):
-            cache[code] = WorkInfo(-1, '', None, error=cache['__aborted__'])
+    info = cache.get(code)
+    if info is None:
+        aborted = cache.get('__aborted__')
+        if aborted:
+            probe = getattr(fetcher, 'try_failback', None)
+            recovered = probe(code) if probe else None
+            if recovered is None:
+                info = WorkInfo(-1, '', error=aborted)
+            else:
+                del cache['__aborted__']
+                info = cache[code] = recovered
+                asked_dlsite = True
         else:
+            asked_dlsite = True
             try:
-                cache[code] = fetcher.fetch(code)
+                info = fetcher.fetch(code)
             except BatchAborted as err:
-                cache[code] = WorkInfo(-1, '', error=str(err), abort=err)
+                info = WorkInfo(-1, '', error=str(err), abort=err)
             except OSError as err:  # requests' network errors are OSError subclasses
-                cache[code] = WorkInfo(0, '', error=str(err))
-            abort = cache[code].abort
+                info = WorkInfo(0, '', error=str(err))
+            cache[code] = info
+            abort = info.abort
             if abort:
                 if abort.fallback:
                     log("**DLsite 無法使用, 其餘作品不再查詢 DLsite, 改用 ASMR.ONE")
                 else:
                     log(f"**DLsite 持續無法使用, 停止查詢其餘作品: {abort}")
                 cache['__aborted__'] = str(abort)
-            if delay:
-                _wait(delay + random.uniform(0, delay / 2), stop)
+        if delay and asked_dlsite:
+            _wait(delay + random.uniform(0, delay / 2), stop)
     _check_stop(stop)
     template = config.template_for(code)
     store_path = os.path.join(src, 'cover.jpg')
     want_cover = (options.download_cover and not options.dry_run and os.path.isdir(src)
                   and not os.path.isfile(store_path))
-    info = with_asmr_one(code, cache[code], template, asmr, cache, log, want_cover)
+    info = with_asmr_one(code, info, template, asmr, cache, log, want_cover)
     if asked_dlsite and info.asmr_rescued and hasattr(fetcher, 'fallback_ok'):
         fetcher.fallback_ok()  # lets the DLsite breaker skip its pause
 

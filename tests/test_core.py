@@ -927,6 +927,33 @@ class ApiFailureTest(ClientMixin, unittest.TestCase):
         self.assertEqual(sum(s.calls.count('info') for s in self.sessions), 3)
         self.assertEqual(self.sleeps, [300])
 
+    def test_failback_probes_once_and_honors_server_retry_after(self):
+        code, next_code = 'RJ01671271', 'RJ01386956'
+        client = self.client(product=[FakeResponse(429, headers={'Retry-After': '600'}),
+                                      FakeResponse(200, [PRODUCT[code]]),
+                                      FakeResponse(200, [PRODUCT[next_code]])])
+        now = [0]
+        client.clock = lambda: now[0]
+        client.blocked_streak = client.block_limit - 1
+        client.rescued = 1
+        client.api_down = True
+        with self.assertRaises(core.BatchAborted):
+            client._service_failed(['service unavailable'])
+        self.assertIsNone(client.try_failback(code))
+        self.assertEqual(self.sessions[0].calls, [])
+        now[0] = 300
+        self.assertIsNone(client.try_failback(code))
+        self.assertEqual(self.sessions[0].calls, ['product'])
+        now[0] = 899
+        self.assertIsNone(client.try_failback(code))
+        self.assertEqual(self.sessions[0].calls, ['product'])
+        now[0] = 900
+        self.assertEqual(client.try_failback(code).fields['title'], PRODUCT[code]['work_name'])
+        self.assertFalse(client.api_down)
+        self.assertEqual(client.fetch(next_code).fields['title'], PRODUCT[next_code]['work_name'])
+        self.assertEqual(self.sessions[0].calls, ['product'] * 3)
+        self.assertEqual(self.sleeps, [])
+
     def test_network_down(self):
         def factory():
             class Down:

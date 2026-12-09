@@ -121,9 +121,10 @@ After：(ゲーム)(全年齢)[150417][VJ009178][Falcom] 英雄伝説 零の軌�
    server error, maintenance page, changed format, network error), the renamer uses DLsite's basic info
    (title, date, age, cover) plus the work's own web page (circle, CV, author, type). Works without a web page
    (e.g. comics sold on comipo, AI works, old English-site works) and translations whose template needs the
-   circle are listed, not renamed. After 3 product-data failures in a row the rest of the run uses the fallback
-   directly. After 3 works in a row without full data from any source it pauses 5 minutes; if still failing,
-   it stops asking DLsite and lists the remaining works.
+   circle are listed, not renamed. After 3 product-data failures in a row the client skips the product endpoint
+   and uses the fallback directly. After a sustained DLsite outage, the batch continues with available fallback
+   data. Once the cooldown and any Retry-After window have passed, a later uncached work can trigger a single
+   product request. A valid response for that work resumes normal DLsite lookups.
 10. Second fallback — ASMR.ONE (RJ/VJ voice works, `asmr_one_fallback`): used when DLsite cannot provide
     metadata needed by the naming template or a requested cover. DLsite data always wins;
     ASMR.ONE fills the gaps (circle, CV, type, date, age, cover). If DLsite has no title at all, the ASMR.ONE title
