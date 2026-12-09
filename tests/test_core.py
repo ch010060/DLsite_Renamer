@@ -848,6 +848,24 @@ class AsmrOneTest(unittest.TestCase):
         self.assertEqual((info.fields['circle'], info.fields['cv']), ('BrownDust2', ['安済知佳']))
         self.assertEqual(info.fields['work_age'], '全年齢')
 
+    def test_basic_title_does_not_trigger_unneeded_lookup(self):
+        basic = core.WorkInfo(200, 'u', {'title': 'Basic', 'cv': None}, partial='basic info')
+        self.assertIs(self.merged('RJ01551365', basic, template='workno title'), basic)
+        self.assertEqual(self.session.calls, [])
+        info = self.merged('RJ01551365', basic, template='workno title', want_cover=True)
+        self.assertTrue(info.fields['img_url'])
+        self.assertFalse(info.asmr_rescued)
+        self.assertEqual(len(self.session.calls), 1)
+
+    def test_disabled_fallback_does_not_query_injected_client(self):
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, 'RJ01551365.zip').touch()
+            asmr = self.client({'api.asmr-200.com': [asmr_ok('RJ01551365')]})
+            report = core.process(root, core.Options(), core.Config(asmr_one_fallback=False),
+                                  self.logs.append, FakeFetcher({}), delay=0, asmr=asmr)
+        self.assertEqual(self.session.calls, [])
+        self.assertEqual(report.renamed, 0)
+
     def test_translation_circle_stays_unknown(self):
         info = self.merged('RJ01004652', core.WorkInfo(404, ''))
         self.assertIsNone(info.fields['circle'])
