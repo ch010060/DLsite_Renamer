@@ -293,6 +293,25 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual([p.category for p in actual.problems], ['conflict', 'conflict'])
         self.assertEqual(actual.renamed, 3)
 
+    def test_hard_link_is_a_separate_occupied_name(self):
+        self.config.templates['rj'] = 'title workno'
+        self.touch('RJ222222 RJ333333.zip')
+        self.touch('RJ333333.zip')
+        src = Path(self.root, 'RJ222222 RJ333333.zip')
+        dst = Path(self.root, 'Moved RJ222222.zip')
+        try:
+            os.link(src, dst)
+        except OSError as err:
+            self.skipTest(f'Filesystem cannot create hard links: {err}')
+        fetcher = FakeFetcher({'RJ222222': dict(FIELDS, title='Moved'),
+                               'RJ333333': dict(FIELDS, title='RJ222222')})
+        preview = self.run_process(fetcher, dry_run=True)
+        actual = self.run_process(fetcher)
+        self.assertEqual(preview, actual)
+        self.assertEqual([(p.code, p.category) for p in actual.problems],
+                         [('RJ222222', 'conflict'), ('RJ333333', 'conflict')])
+        self.assertEqual(self.tree(), ['Moved RJ222222.zip', 'RJ222222 RJ333333.zip', 'RJ333333.zip'])
+
     def test_nfd_name_is_renamed_to_nfc(self):
         self.touch(NFD('ガイド.txt'))
         report = self.run_process(FakeFetcher({}))
