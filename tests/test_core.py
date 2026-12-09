@@ -901,6 +901,16 @@ class AsmrOneTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in info.fields.items() if k != 'cv'}, {k: v for k, v in dl.items() if k != 'cv'})
         self.assertEqual(info.partial, '')
 
+    def test_page_voice_work_without_cv_gets_cv_only(self):
+        code = 'RJ01671271'
+        page = dict(core.fields_from_product(PRODUCT[code]), cv=[])
+        partial = core.WorkInfo(200, 'u', page, partial='data from the web page')
+        plan = {'api.asmr-200.com': [FakeResponse(200, dict(ASMR['RJ105661'], source_id=code))]}
+        info = self.merged(code, partial, plan=plan)
+        self.assertEqual(info.fields, dict(page, cv=['蒼紗', 'さくら真咲']))
+        self.assertFalse(info.asmr_rescued)
+        self.assertEqual(info.partial, partial.partial)
+
     def test_non_voice_work_not_asked(self):  # games, manga, CG are never on ASMR.ONE
         dl = core.fields_from_product(PRODUCT['RJ01386956'])  # シミュレーション -> ゲーム, no CV, has cover
         self.assertEqual(dl['type'], 'ゲーム')
