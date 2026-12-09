@@ -1,5 +1,6 @@
 """Exercise the real Tk widgets with hidden windows and temporary settings."""
 import gc
+import json
 import runpy
 import shutil
 import tempfile
@@ -141,3 +142,32 @@ class GuiTest(unittest.TestCase):
             message = gui['call_in_ui'].call_args.args[3]
         self.assertIn('1 個項目未重命名', message)
         self.assertIn('1 個封面下載失敗', message)
+
+    def test_invalid_gui_settings_fall_back_per_field(self):
+        settings = self.directory / '.gui_settings.json'
+        settings.write_text(json.dumps({'folder': None, 'recursive': 'broken',
+                                        'dlcover': '0', 'dryrun': True}), encoding='utf-8')
+        gui = self.load_gui()
+        self.assertEqual(gui['folder'].get(), '')
+        self.assertEqual((gui['recursive'].get(), gui['dlcover'].get(), gui['dryrun'].get()), (0, 0, 1))
+
+    def test_non_object_settings_use_legacy_folder_and_defaults(self):
+        (self.directory / '.gui_settings.json').write_text('null', encoding='utf-8')
+        (self.directory / '.last_folder').write_text(str(self.directory), encoding='utf-8')
+        gui = self.load_gui()
+        self.assertEqual(gui['folder'].get(), str(self.directory))
+        self.assertEqual(gui['dlcover'].get(), 1)
+
+    def test_failed_settings_save_preserves_existing_file(self):
+        settings = self.directory / '.gui_settings.json'
+        previous = '{"recursive": 0}'
+        settings.write_text(previous, encoding='utf-8')
+        gui = self.load_gui()
+        gui['recursive'].set(1)
+        with patch.object(gui['os'], 'replace', side_effect=OSError('fixture replace failure')) as replace:
+            gui['save_settings']()
+        replace.assert_called_once()
+        self.assertEqual(settings.read_text(encoding='utf-8'), previous)
+        self.assertEqual(list(self.directory.glob('.gui-settings-*')), [])
+        gui['save_settings']()
+        self.assertEqual(json.loads(settings.read_text(encoding='utf-8'))['recursive'], 1)

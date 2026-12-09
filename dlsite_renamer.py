@@ -6,6 +6,7 @@ import queue
 import json
 import sys
 import os
+import tempfile
 
 import renamer_core as core
 
@@ -97,21 +98,33 @@ def load_settings():
     settings = dict(OPTION_DEFAULTS, folder='')
     try:
         with open(SETTINGS_FILE, encoding='utf-8') as f:
-            settings.update(json.load(f))
+            saved = json.load(f)
+        if not isinstance(saved, dict):
+            raise ValueError('GUI settings must be a JSON object')
     except (OSError, ValueError):
-        try:  # first run of v4.3: take the folder remembered by v4.2
+        try:  # Preserve the folder remembered by v4.2 when available.
             with open(OLD_LAST_FOLDER_FILE, encoding='utf-8') as f:
                 settings['folder'] = f.read().strip()
-        except OSError:
+        except (OSError, ValueError):
             pass
+        return settings
+    if isinstance(saved.get('folder'), str):
+        settings['folder'] = saved['folder']
+    for key in OPTION_DEFAULTS:
+        value = saved.get(key)
+        if isinstance(value, (int, str)) and value in (0, 1, '0', '1'):
+            settings[key] = int(value)
     return settings
 
 
 def save_settings():
     data = {'folder': folder.get().strip(), **{k: var.get() for k, var in option_vars.items()}}
     try:
-        with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False)
+        with tempfile.TemporaryDirectory(prefix='.gui-settings-', dir=os.path.dirname(SETTINGS_FILE)) as staging:
+            temporary = os.path.join(staging, 'settings.json')
+            with open(temporary, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(temporary, SETTINGS_FILE)
     except OSError:
         pass  # remembering the settings is a convenience only
 
@@ -435,7 +448,7 @@ except tk.TclError:
 # -- variables ----------------------------------------------------------------------------------------------
 settings = load_settings()
 folder = tk.StringVar(value=settings['folder'] if os.path.isdir(settings['folder']) else '')
-option_vars = {key: tk.IntVar(value=int(settings.get(key, default))) for key, default in OPTION_DEFAULTS.items()}
+option_vars = {key: tk.IntVar(value=settings[key]) for key in OPTION_DEFAULTS}
 deltext, dlcover, recursive, dryrun = (option_vars[k] for k in ('deltext', 'dlcover', 'recursive', 'dryrun'))
 only_problems = tk.IntVar()
 log_open = tk.IntVar()
