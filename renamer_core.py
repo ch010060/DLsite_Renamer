@@ -306,6 +306,7 @@ class WorkInfo:
     fields: dict = None   # None unless status == 200
     error: str = ''       # network error message when status == 0
     partial: str = ''      # why only basic info is available ('' = full data)
+    abort: 'BatchAborted' = None  # usable data with a stop decision for subsequent lookups
 
 
 class BatchAborted(Exception):
@@ -661,7 +662,10 @@ class DlsiteClient:
             return WorkInfo(200, url, fields, partial=reason)
         if info:
             result = WorkInfo(200, url, info, partial='product API and web page unavailable; only basic info')
-            self._service_failed(errors)
+            try:
+                self._service_failed(errors)
+            except BatchAborted as err:
+                result.abort = err
             return result
         return self._failed(code, errors, failures)
 
@@ -1111,14 +1115,16 @@ def _new_name_for(src, name, code, options, config, log, fetcher, cache, report,
             try:
                 cache[code] = fetcher.fetch(code)
             except BatchAborted as err:
-                if err.fallback:
+                cache[code] = WorkInfo(-1, '', error=str(err), abort=err)
+            except OSError as err:  # requests' network errors are OSError subclasses
+                cache[code] = WorkInfo(0, '', error=str(err))
+            abort = cache[code].abort
+            if abort:
+                if abort.fallback:
                     log("**DLsite 無法使用, 其餘作品不再查詢 DLsite, 改用 ASMR.ONE")
                 else:
-                    log(f"**DLsite 持續無法使用, 停止查詢其餘作品: {err}")
-                cache['__aborted__'] = str(err)
-                cache[code] = WorkInfo(-1, '', None, error=str(err))
-            except OSError as err:  # requests' network errors are OSError subclasses
-                cache[code] = WorkInfo(0, '', None, error=str(err))
+                    log(f"**DLsite 持續無法使用, 停止查詢其餘作品: {abort}")
+                cache['__aborted__'] = str(abort)
             if delay:
                 time.sleep(delay + random.uniform(0, delay / 2))  # be polite to the server
     template = config.template_for(code)
